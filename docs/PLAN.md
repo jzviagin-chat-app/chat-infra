@@ -25,6 +25,16 @@ Update it whenever the plan changes, and push it in the same commit as the chang
 - Every instruction says which machine it runs on (Mac / lb VM / ops VM).
 - Never commit `*.tfstate`, `*.tfvars`, `.terraform/` or `sealed-secrets-key-backup*`.
   Run `git status` before every commit.
+- **Development workflow (decided 2026-12-02):** the Claude Code plugin `chat-workflow` in this repo
+  (`plugins/chat-workflow/`, marketplace `chat-app` in `.claude-plugin/marketplace.json`), enabled in every
+  repo's `.claude/settings.json`. The session the owner talks to is the orchestrator (`/chat-workflow:task`):
+  plan with the owner, execute only on the owner's word; then a coding, a review and an e2e agent that live for
+  the whole task and talk only through it. Short path (docs, a button, a small layout fix, a compatible small
+  API change): coder → reviewer. Full path: requirements → unit tests → feature → all unit tests → review →
+  e2e. Failed step → back to the coder, re-checking only the new diff plus anything unchecked; all unit tests
+  green every round; max 3 rounds; gaps go to the owner. Findings: only realistic blockers start a round.
+  General rule: code human readable and easy to understand (`plugins/chat-workflow/rules.md`). Project and
+  language rules come later, in each repo's `CLAUDE.md` or extra plugins.
 
 ### How the system design is shared between repos
 - **Source of truth:** `chat-infra/docs/` — `ARCHITECTURE.md` (the system as built: services, data
@@ -572,3 +582,4 @@ Build steps (each agreed with the owner and merged before the next; detail in `m
 | 2026-11-19 | auth-service: the `otp/request` 202 names the limit behind a long wait (`limit`: `phone_hour` / `phone_day` / `ip_hour` / `ip_day`, as in the 429; absent on a plain cooldown), so clients can tell a number's wait from the network's. ARCHITECTURE §5.5: success answers may carry machine-readable fields too. (auth-service#15) |
 | 2026-11-19 | Phase 8 step 2 done: the mobile app signs in by SMS code against auth-service (register for a new number, tokens in secure storage, sign-out). Login rules recorded in phase 8 item 2: the code step stays, waits from auth-service's 429/503/verify answers kept per number and per device and across restarts. (mobile-app#2) |
 | 2026-11-20 | Phase 9 messaging design revised (from the mobile-app instant-sign-out handoff): inbox numbers taken in the same atomic write as the inbox row (static `last_seq`, conditional batch), fixing a message-loss bug in the counter-first design; devices never skip a missing number (test before phase 9). A gateway (pure socket router, one message at a time per device, ✓ = stored) as a separate module of chat-service, split out later; deliveries and sign-outs via the device's holder channel (registry + channels in Redis db 2, no broadcast). Open: `msg_id` dedup, ✓✓ delivery, gateway details. No multi-region for now. (chat-infra) |
+| 2026-12-02 | Development workflow defined once for all repos: Claude Code plugin `chat-workflow` in chat-infra (orchestrator skill `/chat-workflow:task`; agents coder, reviewer, e2e; general rules printed at session start). Each repo enables it in `.claude/settings.json` and installs it once per clone. (chat-infra) |
