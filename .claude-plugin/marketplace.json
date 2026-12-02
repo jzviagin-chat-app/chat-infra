@@ -1,0 +1,14 @@
+{
+  "name": "chat-app",
+  "owner": {
+    "name": "jzviagin-chat-app"
+  },
+  "description": "Claude Code plugins shared by the repos of the chat system",
+  "plugins": [
+    {
+      "name": "chat-workflow",
+      "source": "./plugins/chat-workflow",
+      "description": "The development workflow and general code rules shared by every repo of the chat system"
+    }
+  ]
+}

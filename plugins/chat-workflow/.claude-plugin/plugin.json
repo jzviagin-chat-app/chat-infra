@@ -1,0 +1,6 @@
+{
+  "name": "chat-workflow",
+  "description": "Shared development workflow (orchestrator + coding, review and e2e agents) and general code rules for every repo of the chat system",
+  "author": { "name": "jzviagin-chat-app" },
+  "repository": "https://github.com/jzviagin-chat-app/chat-infra"
+}

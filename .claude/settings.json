@@ -1,0 +1,10 @@
+{
+  "extraKnownMarketplaces": {
+    "chat-app": {
+      "source": { "source": "github", "repo": "jzviagin-chat-app/chat-infra" }
+    }
+  },
+  "enabledPlugins": {
+    "chat-workflow@chat-app": true
+  }
+}
