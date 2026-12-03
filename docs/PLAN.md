@@ -398,7 +398,7 @@ Full detail: `auth-service/README.md`. Decided on 2026-10-12/13:
 | 5 | Postgres for auth + nightly backups | ✅ done (restore drill passed) |
 | 6 | Cassandra for chat | ✅ done (restore drill passed) |
 | **7** | **Production auth-service** | 🔨 in progress: steps 1–7 and 9 ✅; step 8 = phase 8 (mobile app), step 10 (QR linking) later |
-| **8** | **Mobile app foundation** (first feature: login) | 🔨 steps 1–2 ✅ (design, skeleton, CI, login); step 3 (session) next |
+| **8** | **Mobile app foundation** (first feature: login) | 🔨 steps 1–3 ✅ (design, skeleton, CI, login, session); step 4 (end-to-end trace) next |
 | 9 | Real chat-service messaging | ⏳ |
 | 10+ | Later items (section 8) | ⏳ |
 
@@ -487,8 +487,17 @@ Build steps (each agreed with the owner and merged before the next; detail in `m
    - The code / name step survives closing the app (secure storage, saved automatically after every change);
      deadlines are absolute times on the phone's clock. The user's own number may be shown to them; tokens
      and other people's numbers never.
-3. Session: refresh before expiry (one refresh at a time; the device is the chain), sign-out on
-   `invalid_token`, logout, the devices screen (primary only).
+3. ✅ Session (decided with the owner 2026-11-23…12-03, detail: `mobile-app/README.md` §5, §7):
+   - The access token is refreshed only when a request needs it (less than 60 s left, or a `401
+     invalid_token`), one refresh at a time; nothing on start, foreground or a timer. The new pair is saved
+     before it is used. No answer / `5xx` keeps the session; `401 invalid_refresh_token` or `403
+     account_blocked` signs out with a notice (the reason stays in auth-service's log only).
+   - Server data through TanStack Query behind MobX stores (`MobxQuery`): refetched when a screen shows it
+     again, when the app returns to the foreground and when the network returns; paused offline; retries
+     only no-answer and `5xx` (at most twice). Signing out clears the cache.
+   - The devices screen (primary only; for now a "Devices" button on the home screen, later Settings →
+     Linked devices): name, type, "This phone", last used; remove any device but this phone, after a
+     confirmation (`DELETE /auth/devices/{id}`).
 4. End-to-end check: one login traced app → ingress → auth → Postgres in Grafana.
 
 ### Phase 9: Real chat-service
@@ -583,3 +592,4 @@ Build steps (each agreed with the owner and merged before the next; detail in `m
 | 2026-11-19 | Phase 8 step 2 done: the mobile app signs in by SMS code against auth-service (register for a new number, tokens in secure storage, sign-out). Login rules recorded in phase 8 item 2: the code step stays, waits from auth-service's 429/503/verify answers kept per number and per device and across restarts. (mobile-app#2) |
 | 2026-11-20 | Phase 9 messaging design revised (from the mobile-app instant-sign-out handoff): inbox numbers taken in the same atomic write as the inbox row (static `last_seq`, conditional batch), fixing a message-loss bug in the counter-first design; devices never skip a missing number (test before phase 9). A gateway (pure socket router, one message at a time per device, ✓ = stored) as a separate module of chat-service, split out later; deliveries and sign-outs via the device's holder channel (registry + channels in Redis db 2, no broadcast). Open: `msg_id` dedup, ✓✓ delivery, gateway details. No multi-region for now. (chat-infra) |
 | 2026-12-02 | Development workflow defined once for all repos: Claude Code plugin `chat-workflow` in chat-infra (orchestrator skill `/chat-workflow:task`; agents coder, reviewer, e2e; general rules printed at session start). Each repo enables it in `.claude/settings.json` and installs it once per clone. (chat-infra) |
+| 2026-12-03 | Phase 8 step 3 done: the mobile app refreshes its access token only when a request needs it (one at a time, saved before use; signed out with a notice on `invalid_refresh_token` / `account_blocked`), loads server data through TanStack Query behind MobX stores (refetch on foreground and reconnect, paused offline), and lists and removes devices (primary only). (mobile-app#3, #4, #6, #7) |
