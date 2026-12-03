@@ -17,14 +17,7 @@ spec:
         prometheus.io/path: /metrics
     spec:
       nodeSelector:
-        role: worker # stateless, like chat: runs on the workers
-      topologySpreadConstraints: # one per worker VM where possible
-        - maxSkew: 1
-          topologyKey: kubernetes.io/hostname
-          whenUnsatisfiable: ScheduleAnyway
-          labelSelector:
-            matchLabels:
-              app: auth
+        role: lb # free tier: only 2 VMs (lb, ops); the apps share the lb VM (2 pods each)
       # Runs before the app on every pod start: applies new database migrations (Alembic).
       # Safe with several pods at once (advisory lock in alembic/env.py); a no-op when up to date.
       # If it fails, the new pod never starts and the old pods keep serving.
