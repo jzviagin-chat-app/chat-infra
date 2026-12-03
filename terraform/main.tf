@@ -205,15 +205,18 @@ resource "oci_core_instance" "lb" {
     ]
   }
 
+  # A fresh Ubuntu image, or (lb_boot_volume_id set) an existing boot volume, e.g. the old VM's disk.
   source_details {
-    source_type             = "image"
-    source_id               = data.oci_core_images.ubuntu.images[0].id
-    boot_volume_size_in_gbs = var.boot_volume_gb
+    source_type             = var.lb_boot_volume_id == "" ? "image" : "bootVolume"
+    source_id               = var.lb_boot_volume_id == "" ? data.oci_core_images.ubuntu.images[0].id : var.lb_boot_volume_id
+    boot_volume_size_in_gbs = var.lb_boot_volume_id == "" ? var.boot_volume_gb : null
   }
 
-  metadata = {
+  # cloud-init only on a fresh image: an existing disk is already set up (re-running it would reinstall k3s).
+  # (user_data = null is dropped by the for expression, so an existing disk gets only the SSH key.)
+  metadata = { for k, v in {
     ssh_authorized_keys = local.ssh_key
-    user_data = base64encode(templatefile("${path.module}/cloud-init/server.yaml", {
+    user_data = var.lb_boot_volume_id != "" ? null : base64encode(templatefile("${path.module}/cloud-init/server.yaml", {
       k3s_token      = random_password.k3s_token.result
       vcn_cidr       = local.vcn_cidr
       haproxy_values = file("${path.module}/cloud-init/haproxy-ingress.yaml")
@@ -222,7 +225,7 @@ resource "oci_core_instance" "lb" {
         gitops_repo_url = var.gitops_repo_url
       })
     }))
-  }
+  } : k => v if v != null }
 
   lifecycle {
     # A newer Ubuntu image must not silently replace the running VM.
@@ -304,21 +307,24 @@ resource "oci_core_instance" "ops" {
     nsg_ids          = [oci_core_network_security_group.cluster.id]
   }
 
+  # A fresh Ubuntu image, or (ops_boot_volume_id set) an existing boot volume, e.g. the old VM's disk.
   source_details {
-    source_type             = "image"
-    source_id               = data.oci_core_images.ubuntu.images[0].id
-    boot_volume_size_in_gbs = var.boot_volume_gb
+    source_type             = var.ops_boot_volume_id == "" ? "image" : "bootVolume"
+    source_id               = var.ops_boot_volume_id == "" ? data.oci_core_images.ubuntu.images[0].id : var.ops_boot_volume_id
+    boot_volume_size_in_gbs = var.ops_boot_volume_id == "" ? var.boot_volume_gb : null
   }
 
-  metadata = {
+  # cloud-init only on a fresh image: an existing disk is already set up (re-running it would reinstall k3s).
+  # (user_data = null is dropped by the for expression, so an existing disk gets only the SSH key.)
+  metadata = { for k, v in {
     ssh_authorized_keys = local.ssh_key
-    user_data = base64encode(templatefile("${path.module}/cloud-init/agent.yaml", {
+    user_data = var.ops_boot_volume_id != "" ? null : base64encode(templatefile("${path.module}/cloud-init/agent.yaml", {
       k3s_token = random_password.k3s_token.result
       server_ip = local.lb_private_ip
       vcn_cidr  = local.vcn_cidr
       node_role = "ops"
     }))
-  }
+  } : k => v if v != null }
 
   lifecycle {
     # A newer Ubuntu image must not silently replace the running VM (and its data).
