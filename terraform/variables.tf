@@ -33,9 +33,9 @@ variable "availability_domain_index" {
 }
 
 variable "worker_count" {
-  description = "Number of chat worker VMs"
+  description = "Number of chat worker VMs. 0 on the free tier: lb + ops already use the whole Ampere A1 allowance (2 OCPUs / 12 GB)"
   type        = number
-  default     = 2
+  default     = 0
 }
 
 variable "budget_alert_email" {

@@ -4,7 +4,7 @@ The current shape of the whole system: which services exist, what each owns, how
 and the conventions every repo follows. **Keep it true:** when a change alters anything here, update this file
 in the same task (and add a row to the change log in `PLAN.md`). Plans and phases live in `PLAN.md`.
 
-Last updated: 2026-12-03.
+Last updated: 2026-12-03 (cluster rebuilt on 2 VMs).
 
 ---
 
@@ -29,13 +29,10 @@ Last updated: 2026-12-03.
 ┌───────────────────────────▼───────────────────────────┐
 │ lb node     k3s control plane, HAProxy ingress (leastconn), Argo CD, cert-manager,
 │             Sealed Secrets controller, Redis (namespace default)
-└──────┬───────────────────────────────────────┬────────┘
-       │ /auth/*  → Service auth:8000           │ /*  (incl. WebSocket /ws) → Service chat:8000
-┌──────▼──────────────┐  ┌──────────────────────▼─┐
-│ worker ×2           │  │  auth pods (2), chat pods (2) — stateless, spread over both workers
-└──────┬──────────────┘  └──────────┬─────────────┘
-       │ Postgres                    │ Cassandra, Redis
-┌──────▼─────────────────────────────▼──────────────────┐
+│             auth pods (2): /auth/*, chat pods (2): /* incl. WebSocket /ws (same VM)
+└──────┬────────────────────────────────────────────────┘
+       │ Postgres, Cassandra
+┌──────▼────────────────────────────────────────────────┐
 │ ops node   Postgres 17 (ns database), Cassandra 5.0.9 (ns chat-db),
 │            Loki, Tempo, Prometheus, Grafana, Alloy (ns observability)
 └───────────────────────────────────────────────────────┘
@@ -50,9 +47,10 @@ and passes it to the apps in `X-Forwarded-For` (apps run uvicorn with `--proxy-h
 by k3s from `/var/lib/rancher/k3s/server/manifests/haproxy-ingress.yaml` on the lb VM (written by cloud-init from
 `terraform/cloud-init/haproxy-ingress.yaml`); changes must be made in both places (Terraform ignores user-data changes).
 
-Oracle Cloud Always Free: 4 ARM VMs (1 OCPU / 6 GB / 50 GB each) = the whole free allowance.
-Node labels: `role=lb`, `role=worker`, `role=ops`. Rule: **stateless app pods on workers, stateful things on
-`ops` (databases) or `lb` (Redis)**.
+Oracle Cloud Always Free: Ampere A1 = **2 OCPUs / 12 GB in total** (the account's Limits page). So 2 VMs of
+1 OCPU / 6 GB / 50 GB. Node labels: `role=lb`, `role=ops`. Rule: **apps and Redis on `lb`, databases and
+observability on `ops`**. (Until 2026-11-23 there were also 2 worker VMs; they only ran on trial credits, see
+`PLAN.md` change log.)
 
 ## 3. Services
 

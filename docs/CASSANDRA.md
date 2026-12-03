@@ -29,7 +29,7 @@ To run one again, delete its finished pod first: `kubectl -n chat-db delete pod 
 ## Settings
 - Cluster `chat`, datacenter `dc1` (GossipingPropertyFileSnitch), keyspace `chat` with replication `dc1: 1`.
   When more nodes are added: raise to 3 and run a repair.
-- Heap 1.5 GB, direct memory 512 MB, container limit 2.5 GiB. Takes ~1.5 min to start on 1 OCPU.
+- Heap 1 GB, direct memory 256 MB, container limit 1.75 GiB (free tier, since 2026-12-03; was 1.5 GB / 2.5 GiB). Takes ~1.5 min to start on 1 OCPU.
 - Password login on. The built-in `cassandra` user is disabled.
 
 ## Users
@@ -92,7 +92,7 @@ kubectl -n chat-db exec cassandra-0 -c backup -- /scripts/backup.sh    # run one
 Harmless lines: `WARNING: package jdk.internal…`, rclone's `Config file … not found`.
 
 ## Restore drill (after any change to Cassandra or the backup)
-Restores the newest backup into a temporary Cassandra inside a throwaway pod on a worker node. The real Cassandra is never touched.
+Restores the newest backup into a temporary Cassandra inside a throwaway pod on the lb node. The real Cassandra is never touched.
 ```bash
 PW=$(kubectl -n chat-db get secret cassandra-credentials -o jsonpath='{.data.ADMIN_PASSWORD}' | base64 -d)
 # 1. test row
