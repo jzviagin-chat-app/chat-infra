@@ -119,11 +119,15 @@ variable "backups_max_days" {
 variable "lb_boot_volume_id" {
   description = "Existing boot volume for the lb VM (empty = fresh Ubuntu image + cloud-init)"
   type        = string
-  default     = ""
+  # The old chat-lb disk, kept by Oracle when it deleted the VM (2026-11-23). Not a secret: only usable
+  # from this tenancy. Set back to "" only to build the VM from scratch.
+  default = "ocid1.bootvolume.oc1.il-jerusalem-1.abwxiljrvxnzpiqkdi7wx7pijgjgj5l2sowrvws46a5uizjhqnzkmdmqb2ea"
 }
 
 variable "ops_boot_volume_id" {
   description = "Existing boot volume for the ops VM (empty = fresh Ubuntu image + cloud-init)"
   type        = string
-  default     = ""
+  # The old chat-ops disk, kept by Oracle when it deleted the VM (2026-11-23). Not a secret: only usable
+  # from this tenancy. Set back to "" only to build the VM from scratch.
+  default = "ocid1.bootvolume.oc1.il-jerusalem-1.abwxiljrukq6p33znqzyrayeviynbl3mndsh62exz7mlw47cj6bntxkzty2q"
 }
