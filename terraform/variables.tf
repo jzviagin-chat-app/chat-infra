@@ -113,3 +113,17 @@ variable "backups_max_days" {
   type        = number
   default     = 14
 }
+
+# Recovery: start lb / ops from an existing boot volume (e.g. a VM's disk kept after the VM was deleted)
+# instead of a fresh Ubuntu image. Empty = fresh image. OCID from the console: Storage > Boot Volumes.
+variable "lb_boot_volume_id" {
+  description = "Existing boot volume for the lb VM (empty = fresh Ubuntu image + cloud-init)"
+  type        = string
+  default     = ""
+}
+
+variable "ops_boot_volume_id" {
+  description = "Existing boot volume for the ops VM (empty = fresh Ubuntu image + cloud-init)"
+  type        = string
+  default     = ""
+}
