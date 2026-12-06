@@ -53,9 +53,9 @@ spec:
             - name: CASSANDRA_ENDPOINT_SNITCH
               value: GossipingPropertyFileSnitch # datacenter "dc1", ready for more nodes later
             - name: MAX_HEAP_SIZE
-              value: 1024M # free tier: the ops VM has 6 GB for everything
+              value: 1536M
             - name: MAX_DIRECT_MEMORY_SIZE
-              value: 256M
+              value: 512M
           ports:
             - name: cql
               containerPort: 9042
@@ -65,9 +65,9 @@ spec:
           resources:
             requests:
               cpu: 200m
-              memory: 1536Mi
+              memory: 2Gi
             limits:
-              memory: 1792Mi # heap 1G + direct 256M + JVM overhead
+              memory: 2560Mi # heap 1.5G + direct 512M + JVM overhead
           # Cassandra takes 1-3 minutes to start on 1 OCPU; port 9042 opens when it is ready for clients.
           startupProbe:
             tcpSocket:

@@ -18,20 +18,20 @@ locals {
 # ---------------------------------------------------------------------------
 # Free-tier guard: `terraform plan` fails before anything is created if the
 # requested sizes exceed the Always Free allowance.
-# The Ampere A1 allowance is 2 OCPUs / 12 GB in total (the account's Limits page:
-# standard-a1-core-regional-count = 2, standard-a1-memory-regional-count = 12).
-# It used to be 4 / 24: a cluster built to the old numbers ran only on trial credits
-# and Oracle deleted it 30 days after the trial ended (2026-11-23).
+# Ampere A1: a PAID tenancy (Pay As You Go, ours since 2026-12-03) gets the first
+# 3,000 OCPU-hours and 18,000 GB-hours per month free (OCI price list); 4 VMs of
+# 1 OCPU / 6 GB use 2,976 / 17,856 in a 31-day month. A free (unpaid) tenancy gets
+# only 1,500 / 9,000 (2 OCPU / 12 GB): there, use worker_count = 0.
 # ---------------------------------------------------------------------------
 resource "terraform_data" "free_tier_guard" {
   lifecycle {
     precondition {
-      condition     = local.total_ocpus <= 2
-      error_message = "Total OCPUs would be ${local.total_ocpus}; Always Free allows 2."
+      condition     = local.total_ocpus <= 4
+      error_message = "Total OCPUs would be ${local.total_ocpus}; the A1 free allowance is 4."
     }
     precondition {
-      condition     = local.total_memory_gb <= 12
-      error_message = "Total memory would be ${local.total_memory_gb} GB; Always Free allows 12 GB."
+      condition     = local.total_memory_gb <= 24
+      error_message = "Total memory would be ${local.total_memory_gb} GB; the A1 free allowance is 24 GB."
     }
     precondition {
       condition     = local.total_disk_gb <= 200

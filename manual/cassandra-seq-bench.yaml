@@ -126,7 +126,7 @@ metadata:
 spec:
   restartPolicy: Never
   nodeSelector:
-    role: lb # run the client on another VM, like chat-service will (free tier: on lb)
+    role: worker # run the client on another VM, like chat-service will
   volumes:
     - name: bench
       configMap:

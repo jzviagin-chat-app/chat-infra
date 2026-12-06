@@ -15,5 +15,5 @@ output "ssh_ops" {
 }
 
 output "free_tier_usage" {
-  value = "OCPU ${local.total_ocpus}/2, memory ${local.total_memory_gb}/12 GB, disk ${local.total_disk_gb}/200 GB"
+  value = "OCPU ${local.total_ocpus}/4, memory ${local.total_memory_gb}/24 GB, disk ${local.total_disk_gb}/200 GB"
 }

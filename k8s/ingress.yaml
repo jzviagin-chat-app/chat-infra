@@ -19,10 +19,10 @@ spec:
   ingressClassName: haproxy
   tls:
     - hosts:
-        - jzviagin-chat-app.129-159-150-34.sslip.io
+        - jzviagin-chat-app.158-178-250-154.sslip.io
       secretName: public-tls
   rules:
-    - host: jzviagin-chat-app.129-159-150-34.sslip.io
+    - host: jzviagin-chat-app.158-178-250-154.sslip.io
       http:
         paths:
           # The most specific prefix wins: /auth/... goes to auth, everything else to chat.

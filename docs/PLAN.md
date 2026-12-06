@@ -73,20 +73,22 @@ owner merges the PR → Argo CD syncs k8s/ → pods roll
 
 ## 3. Infrastructure
 
-### 3.1 Cloud: Oracle Cloud Always Free (Ampere A1: 2 OCPU / 12 GB RAM; 200 GB block storage, ARM)
+### 3.1 Cloud: Oracle Cloud, Pay As You Go inside the free allowance (Ampere A1: 4 OCPU / 24 GB RAM; 200 GB block storage, ARM)
 Terraform (`terraform/`, OCI provider) creates everything. A **free-tier guard**
 (`terraform_data` preconditions in `main.tf`) makes `terraform plan` fail if the sizes ever go over
 the Always Free limits. A **budget alert** emails `budget_alert_email` if anything costs money.
 
 | Node | Size | k3s role | Runs |
 |---|---|---|---|
-| `lb` (10.0.0.10, public IP) | 1 OCPU / 6 GB / 50 GB | control plane, label `role=lb` | HAProxy ingress, Argo CD, cert-manager, Sealed Secrets, Redis, auth-service ×2, chat-service ×2 |
+| `lb` (10.0.0.10, public IP) | 1 OCPU / 6 GB / 50 GB | control plane, label `role=lb` | HAProxy ingress, Argo CD, cert-manager, Sealed Secrets, Redis |
+| `worker` ×2 (instance pool) | 1 OCPU / 6 GB / 50 GB each | agent, label `role=worker` | chat-service, auth-service pods |
 | `ops` | 1 OCPU / 6 GB / 50 GB | agent, label `role=ops` | Postgres, Cassandra, observability stack |
 
-Total: 2 OCPU / 12 GB / 100 GB. The A1 part is exactly the free limit: **no room for more VMs.** The worker
-instance pool stays in Terraform with `worker_count = 0` (only for a paid account).
-**Lesson (2026-12-03):** the free limit is what the account's *Limits, Quotas and Usage* page shows, not what
-a trial allows or what older docs say. Check it before sizing anything.
+Total: 4 OCPU / 24 GB / 200 GB, exactly the free allowance of a **paid** tenancy (3,000 OCPU-hours / 18,000
+GB-hours a month; 4 VMs use 2,976 / 17,856 in a 31-day month). **No room for more VMs.**
+**Lesson (2026-12-03):** a free (unpaid) tenancy gets only 2 OCPU / 12 GB (Always Free docs, the account's
+*Limits, Quotas and Usage* page); a trial allows more for 30 days only. Check the allowance before sizing
+anything. On a free tenancy: `worker_count = 0`, guard 2 / 12, apps on `lb` (the change of 2026-12-03).
 
 Network: VCN 10.0.0.0/16, one public subnet, internet gateway. NSGs: `cluster` (all traffic inside the
 VCN, plus SSH from `ssh_source_cidr`) and `web` (80/443 to `lb` only).
@@ -96,7 +98,7 @@ VCN, plus SSH from `ssh_source_cidr`) and `web` (80/443 to `lb` only).
 |---|---|
 | k3s | Kubernetes (Traefik disabled) |
 | HAProxy ingress | Entry point on `lb`, `leastconn` balancing (good for long-lived WebSockets) |
-| cert-manager + Let's Encrypt | HTTPS for `jzviagin-chat-app.129-159-150-34.sslip.io`; HTTP redirects to 443 |
+| cert-manager + Let's Encrypt | HTTPS for `jzviagin-chat-app.158-178-250-154.sslip.io`; HTTP redirects to 443 |
 | Argo CD | GitOps: deploys everything in `chat-infra/k8s/` |
 | Sealed Secrets | Secrets are encrypted offline with `sealed-secrets/pub-cert.pem` (`kubeseal`) and committed safely. The controller key backup lives outside git |
 | Redis | On `lb`. Connection registry + pub/sub between chat instances (db 0); auth's rate-limit counters (db 1). **Holds only rebuildable state** |
@@ -124,11 +126,11 @@ Grafana reads all three (reachable only through an SSH tunnel)
 ```
 - Logs: one JSON object per line, with `level`, `msg` and `trace_id`. Never log OTP codes, tokens or full phone numbers.
 - Traces: W3C `traceparent` header propagated across HTTP, WebSocket and Redis messages.
-- Grafana tunnel (Mac): `ssh -N -o ServerAliveInterval=30 -L 3000:<grafana ClusterIP>:80 ubuntu@129.159.150.34`.
+- Grafana tunnel (Mac): `ssh -N -o ServerAliveInterval=30 -L 3000:<grafana ClusterIP>:80 ubuntu@158.178.250.154`.
 
 ### 3.5 Memory budget on `ops` (6 GB) ⚠️
 The `ops` node runs Loki, Tempo, Prometheus, Grafana (1 GiB limit), Alloy, Postgres and Cassandra.
-- Cassandra target: ~1 GB heap (~1.75 GB container) since the 2-VM rebuild (was 1.5 GB / 2.5 GB).
+- Cassandra target: ~1.5 GB heap (~2.5 GB container) (1 GB / 1.75 GB while on 2 VMs, Dec 3–6, 2026).
 - Postgres target: ~512 MB.
 
 Measured on 2026-10-09 with everything running (including Cassandra): `ops` at ~60% (3.5 GB of 5.8 GB).
@@ -427,7 +429,7 @@ How to use it: `docs/DATABASE.md`.
 
 ### Phase 6: Cassandra for chat ✅
 How to use it: `docs/CASSANDRA.md`.
-1. Cassandra 5.0.9 on `ops` (namespace `chat-db`), 1.5 GB heap (1 GB since the 2-VM rebuild), datacenter `dc1`, replication 1 for now.
+1. Cassandra 5.0.9 on `ops` (namespace `chat-db`), 1.5 GB heap, datacenter `dc1`, replication 1 for now.
 2. Password login on. Users:
    - `admin` (superuser);
    - `chat_app` (read/write on `chat` only).
@@ -436,7 +438,7 @@ How to use it: `docs/CASSANDRA.md`.
 3. 7 tables (`manual/cassandra-schema.yaml`). Numbering decided: LWT (section 5.1, with benchmark).
 4. Backups: a sidecar in the Cassandra pod. At 00:45 UTC it runs `nodetool snapshot` → tar.gz → `chat-backups/cassandra/`.
    - Lesson: rclone copied into another image needs the CA certificate list too (`SSL_CERT_FILE`).
-5. Restore drill (`manual/cassandra-restore-test.yaml`): restores into a temporary Cassandra on another node (a worker then, lb now) and checks a test row.
+5. Restore drill (`manual/cassandra-restore-test.yaml`): restores into a temporary Cassandra on a worker and checks a test row.
 
 ### Phase 7: Production auth-service
 Build steps (each tested and deployed before the next; detail in `auth-service/README.md`):
@@ -597,3 +599,4 @@ Build steps (each agreed with the owner and merged before the next; detail in `m
 | 2026-12-03 | Phase 8 step 3 done: the mobile app refreshes its access token only when a request needs it (one at a time, saved before use; signed out with a notice on `invalid_refresh_token` / `account_blocked`), loads server data through TanStack Query behind MobX stores (refetch on foreground and reconnect, paused offline), and lists and removes devices (primary only). (mobile-app#3, #4, #6, #7) |
 | 2026-12-03 | **Cluster lost and rebuilt.** Oracle deleted all 4 VMs on 2026-11-23: the account's Always Free Ampere A1 limit is 2 OCPU / 12 GB (Limits page), the cluster used 4 / 24 (designed to an outdated allowance), which only ran on trial credits; the trial ended 2026-10-25 and Oracle reclaimed everything above Always Free 30 days later (emails + audit log: only Oracle services acted). Kept: git, buckets with backups up to Nov 23, the Sealed Secrets key backup. Rebuilt on 2 VMs (lb: apps + platform; ops: databases + observability), 2 auth + 2 chat pods on lb, Cassandra heap 1 GB, Terraform free-tier guard 2 / 12, `worker_count` 0. New public IP → new sslip.io host. (chat-infra) |
 | 2026-12-03 | Recovery path: Oracle deleted the VMs but **kept their boot volumes** (4 × 50 GB, which blocked new VMs: 200 GB free limit). The 2 worker volumes were deleted; `chat-lb` and `chat-ops` restart from their old boot volumes (new Terraform variables `lb_boot_volume_id` / `ops_boot_volume_id`; no cloud-init on an existing disk), so the cluster, its data and the Sealed Secrets key come back as they were on Nov 23. (chat-infra) |
+| 2026-12-06 | **Back to 4 VMs.** The 2-VM rebuild could not start ("Out of host capacity" for days) until the account was upgraded to Pay As You Go (2026-12-03); `chat-lb` / `chat-ops` then came back from their old boot volumes with all data. A paid tenancy gets 3,000 OCPU-hours / 18,000 GB-hours of A1 free per month (OCI price list; the Always Free docs say 1,500 / 9,000 for free tenancies), enough for 4 × 1 OCPU / 6 GB; 4 VMs ran 2 days at €0 in a billing test. Undone the 2-VM changes: 2 workers, auth / chat back on the workers (spread), Cassandra heap 1.5 GB, guard 4 / 24. New lb IP 158.178.250.154 → host `jzviagin-chat-app.158-178-250-154.sslip.io`. To go back to 2 VMs: revert this change. Watch: A1 cost must stay €0 after ~Dec 20 (it would start then if the free amount were 1,500 / 9,000). (chat-infra) |
