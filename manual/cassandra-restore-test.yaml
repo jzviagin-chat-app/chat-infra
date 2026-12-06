@@ -21,7 +21,7 @@ metadata:
 spec:
   restartPolicy: Never
   nodeSelector:
-    role: lb # keeps the load off the ops node (free tier: no worker VMs)
+    role: worker # plenty of free memory there; keeps the load off the ops node
   volumes:
     - name: restore
       emptyDir: {}

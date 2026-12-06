@@ -13,7 +13,14 @@ spec:
         app: chat
     spec:
       nodeSelector:
-        role: lb # free tier: only 2 VMs (lb, ops); the apps share the lb VM (2 pods each)
+        role: worker # never on the LB VM
+      topologySpreadConstraints: # one per worker VM where possible
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app: chat
       containers:
         - name: chat
           # The tag is bumped automatically by a PR from the chat-service pipeline.
