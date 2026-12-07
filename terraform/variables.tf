@@ -32,6 +32,12 @@ variable "availability_domain_index" {
   default     = 0
 }
 
+variable "k3s_version" {
+  description = "k3s version every VM installs (server and agents must match; an agent must never be newer than the server). To upgrade: change it here, then upgrade the running nodes, server (lb) first."
+  type        = string
+  default     = "v1.36.4+k3s1"
+}
+
 variable "worker_count" {
   description = "Number of chat worker VMs. 2 on a paid tenancy (A1 free: 4 OCPU / 24 GB in total); 0 on a free tenancy (2 OCPU / 12 GB: lb + ops only)"
   type        = number

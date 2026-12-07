@@ -218,6 +218,7 @@ resource "oci_core_instance" "lb" {
     ssh_authorized_keys = local.ssh_key
     user_data = var.lb_boot_volume_id != "" ? null : base64encode(templatefile("${path.module}/cloud-init/server.yaml", {
       k3s_token      = random_password.k3s_token.result
+      k3s_version    = var.k3s_version
       vcn_cidr       = local.vcn_cidr
       haproxy_values = file("${path.module}/cloud-init/haproxy-ingress.yaml")
       argocd_values  = file("${path.module}/cloud-init/argocd.yaml")
@@ -268,10 +269,11 @@ resource "oci_core_instance_configuration" "worker" {
       metadata = {
         ssh_authorized_keys = local.ssh_key
         user_data = base64encode(templatefile("${path.module}/cloud-init/agent.yaml", {
-          k3s_token = random_password.k3s_token.result
-          server_ip = local.lb_private_ip
-          vcn_cidr  = local.vcn_cidr
-          node_role = "worker"
+          k3s_token   = random_password.k3s_token.result
+          k3s_version = var.k3s_version
+          server_ip   = local.lb_private_ip
+          vcn_cidr    = local.vcn_cidr
+          node_role   = "worker"
         }))
       }
     }
@@ -279,6 +281,9 @@ resource "oci_core_instance_configuration" "worker" {
 
   lifecycle {
     ignore_changes = [instance_details[0].launch_details[0].source_details[0].image_id]
+    # A change (e.g. k3s_version) replaces the template; the pool still uses the old one,
+    # so the new one must exist before the old one is deleted. Running workers are not replaced.
+    create_before_destroy = true
   }
 }
 
@@ -319,10 +324,11 @@ resource "oci_core_instance" "ops" {
   metadata = { for k, v in {
     ssh_authorized_keys = local.ssh_key
     user_data = var.ops_boot_volume_id != "" ? null : base64encode(templatefile("${path.module}/cloud-init/agent.yaml", {
-      k3s_token = random_password.k3s_token.result
-      server_ip = local.lb_private_ip
-      vcn_cidr  = local.vcn_cidr
-      node_role = "ops"
+      k3s_token   = random_password.k3s_token.result
+      k3s_version = var.k3s_version
+      server_ip   = local.lb_private_ip
+      vcn_cidr    = local.vcn_cidr
+      node_role   = "ops"
     }))
   } : k => v if v != null }
 
