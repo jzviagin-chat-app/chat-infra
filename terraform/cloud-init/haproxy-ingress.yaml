@@ -23,3 +23,6 @@ spec:
       config:
         load-balance: leastconn
         timeout-tunnel: 1h
+        # One access-log line per request to stdout; Alloy ships it to Loki
+        # ({namespace="haproxy-controller"}). The Ingress adds the request's traceparent to each line.
+        syslog-server: "address:stdout, format: raw, facility:daemon"

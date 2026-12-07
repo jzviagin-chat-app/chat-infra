@@ -45,6 +45,16 @@ To stop the old one, on the lb VM: `pgrep -af port-forward`, then `kill <pid>`.
 {namespace="observability", pod=~"loki.*"}         Loki's own logs
 ```
 
+**Follow one request by its trace id** (the app sends a `traceparent`; HAProxy logs it in `{…}`)
+```
+{namespace="haproxy-controller"} |= "<trace id>"    HAProxy's line: status, timings
+{app="auth"} | json | trace_id="<trace id>"        auth-service's lines; in Tempo: search the same trace id
+```
+Reading it: HAProxy line + auth trace → the request reached auth. HAProxy line with `429` / `503` and no
+trace → HAProxy answered itself. No HAProxy line → the request never reached the server.
+HAProxy's lines hold the client IP, method, URL (may contain a device id), status, timings and the
+`traceparent`; never bodies or other headers (so no phone numbers, codes or tokens).
+
 **Prometheus**
 ```
 sum by (node) (rate(node_cpu_seconds_total{mode!="idle"}[5m]))     CPU per node
@@ -81,6 +91,7 @@ auth-service metrics: `http_requests_total`, `http_request_duration_seconds`, `a
   Tempo polls the bucket every 15 min. Check monthly request counts in the Oracle console
   (bucket → Metrics) for the first weeks.
 - Loki ingestion limit: 4 MB/s per tenant, so a runaway pod can't fill the bucket.
+- HAProxy access logs: one short line per request through the ingress (in-cluster probes don't pass it).
 
 ## Troubleshooting
 ```bash

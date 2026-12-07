@@ -4,7 +4,7 @@ The current shape of the whole system: which services exist, what each owns, how
 and the conventions every repo follows. **Keep it true:** when a change alters anything here, update this file
 in the same task (and add a row to the change log in `PLAN.md`). Plans and phases live in `PLAN.md`.
 
-Last updated: 2026-12-06 (back to 4 VMs on the paid account).
+Last updated: 2026-12-07 (HAProxy access logs with traceparent).
 
 ---
 
@@ -44,6 +44,11 @@ Last updated: 2026-12-06 (back to 4 VMs on the paid account).
 
 Rate limiting at the edge: HAProxy allows 200 requests per 10 s per client IP on every route (`k8s/ingress.yaml`),
 then answers `429`. Deliberately generous (carrier-grade NAT); stricter, business-specific limits live in the services.
+
+Access logs: HAProxy writes one line per request to its stdout (`syslog-server` in the HelmChart's
+`controller.config`, in both places, see below), capturing the request's `traceparent` header
+(`haproxy.org/request-capture` in `k8s/ingress.yaml`). Alloy ships them to Loki (`{namespace="haproxy-controller"}`),
+so a trace id also finds requests HAProxy answered itself (`429`, `503`).
 
 Client IPs: the HAProxy ingress Service uses `externalTrafficPolicy: Local`, so HAProxy sees the real client IP
 and passes it to the apps in `X-Forwarded-For` (apps run uvicorn with `--proxy-headers`). Note: HAProxy is installed
@@ -178,7 +183,8 @@ The socket is held by the **gateway**, a separate module of chat-service for now
 - **Traces:** OpenTelemetry to `alloy.observability.svc:4317` (gRPC) / `:4318` (HTTP). auth-service sends
   traces (live): one per request, with spans for each Postgres query, Redis command and outgoing HTTP call;
   log lines inside a request carry `trace_id` and `span_id`. W3C `traceparent` propagation across services
-  (HTTP, WebSocket, Redis messages) stays planned (chat-service, phase 9).
+  (HTTP, WebSocket, Redis messages) stays planned (chat-service, phase 9). HAProxy records no spans
+  (HAProxy 3.2, no OpenTelemetry built in); it logs each request's `traceparent` value (§2).
 - **Metrics:** each service serves Prometheus metrics at `GET /metrics` (root path, not routed by the ingress)
   and its pod template carries the `prometheus.io/scrape|port|path` annotations; Prometheus scrapes every 60 s.
   Labels hold only fixed values (route template, status, outcome), never phone numbers, codes, tokens or ids.
