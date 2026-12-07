@@ -8,4 +8,6 @@ runcmd:
   - netfilter-persistent save
   # Install k3s as an agent and join the server. If the server is not up yet,
   # the agent keeps retrying until it is.
-  - curl -sfL https://get.k3s.io | K3S_URL='https://${server_ip}:6443' K3S_TOKEN='${k3s_token}' INSTALL_K3S_EXEC='agent --node-label role=${node_role}' sh -
+  # Fixed version (var.k3s_version): without it the installer takes the newest k3s on the
+  # day the VM is created, and a worker newer than the server is not supported.
+  - curl -sfL https://get.k3s.io | INSTALL_K3S_VERSION='${k3s_version}' K3S_URL='https://${server_ip}:6443' K3S_TOKEN='${k3s_token}' INSTALL_K3S_EXEC='agent --node-label role=${node_role}' sh -

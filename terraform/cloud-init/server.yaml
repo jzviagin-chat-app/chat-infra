@@ -33,4 +33,5 @@ runcmd:
   # k3s server = control plane. Built-in Traefik is disabled because we use HAProxy.
   # Labels: role=lb pins the ingress and Argo CD here; enablelb makes this the
   # only node that exposes ports 80/443.
-  - curl -sfL https://get.k3s.io | K3S_TOKEN='${k3s_token}' INSTALL_K3S_EXEC='server --disable traefik --write-kubeconfig-mode 644 --node-label role=lb --node-label svccontroller.k3s.cattle.io/enablelb=true' sh -
+  # Fixed version (var.k3s_version), the same on every VM: see agent.yaml.
+  - curl -sfL https://get.k3s.io | INSTALL_K3S_VERSION='${k3s_version}' K3S_TOKEN='${k3s_token}' INSTALL_K3S_EXEC='server --disable traefik --write-kubeconfig-mode 644 --node-label role=lb --node-label svccontroller.k3s.cattle.io/enablelb=true' sh -
