@@ -15,6 +15,10 @@ metadata:
     haproxy.org/rate-limit-requests: "200"
     haproxy.org/rate-limit-period: "10s"
     haproxy.org/rate-limit-status-code: "429"
+    # Copies the request's W3C traceparent (sent by the app) into HAProxy's access-log line, shown
+    # in {...}. So a trace id also finds requests HAProxy answered itself (429, 503). No spans:
+    # our HAProxy (3.2) has no OpenTelemetry built in.
+    haproxy.org/request-capture: req.fhdr(traceparent)
 spec:
   ingressClassName: haproxy
   tls:
