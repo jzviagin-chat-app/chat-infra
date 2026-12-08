@@ -303,6 +303,13 @@ Rules:
     stays as a never-expiring copy, updated after each insert, read only when the static value is gone.
   - **To test before phase 9** (a manual job, like the phase 6 benchmark): atomicity under contention, speed
     with the message inside the transaction, expiry and TimeWindowCompaction with the static column.
+    - Atomicity + speed: `manual/cassandra-inbox-atomic-test.yaml` (HOT: 50 writers on 1 device; MANY: 50 writers
+      on 50 devices; 10 min each). Checks numbers 1..N with no duplicates or holes, every message at the number
+      its writer was told, `last_seq` = top, and a reader that never sees a number without its message. Dry run
+      on a local Cassandra 5.0.9 (60 s each, 2026-12-08): ATOMIC OK; HOT 238 msg/s (median 93 ms, p99 1.4 s),
+      MANY 1,146 msg/s (median 39 ms); two deliberately broken versions (number and message written separately;
+      a lost race still writing its row) were both caught. On our cluster: result pending.
+    - Expiry and TimeWindowCompaction: not yet.
   - Known costs: one LWT per recipient device (a slow ✓ for big groups), contention on one busy device,
     timeouts with an unknown result (a retry must find out whether the row exists: `msg_id` dedup, §7).
   - Conversation numbers (`conversation_seq`) keep the counter row: they only order the display, and a gap
@@ -606,3 +613,4 @@ Build steps (each agreed with the owner and merged before the next; detail in `m
 | 2026-12-07 | mobile-app points release builds at the new host `jzviagin-chat-app.158-178-250-154.sslip.io` (`.env.production`). First test of the restored cluster from the app: an SMS sign-in on the owner's phone against prod worked (real SMS, code verified, signed in), so the restored SMS key, OTP pepper and JWT signing key are good. (mobile-app#10) |
 | 2026-12-07 | HAProxy access logs: one line per request on stdout (HelmChart `controller.config` `syslog-server`, cloud-init + live manifest) with the request's `traceparent` captured (`haproxy.org/request-capture` in `k8s/ingress.yaml`), shipped to Loki by Alloy. For phase 8 step 4: a trace id from the app finds HAProxy's line too, also for requests HAProxy answered itself (429/503). HAProxy spans (OpenTelemetry filter: HAProxy 3.4+ and a custom build; ours is 3.2 without it) not now. (chat-infra) |
 | 2026-12-08 | Phase 8 step 4 done: the mobile app sends a W3C `traceparent` (new id per request, flag `01`, ids from `expo-crypto`) on every auth-service call; development builds log each call's trace id. Verified on production: 7 calls each found by trace id in HAProxy's line, Tempo and auth's logs. The app's own span comes with "Mobile app observability". (mobile-app#11) |
+| 2026-12-08 | Stress test of the phase 9 inbox write (`last_seq` N→N+1 + the message in one conditional batch): `manual/cassandra-inbox-atomic-test.yaml`, a manual job like the phase 6 benchmark (scratch table, dropped at the end). Dry run on a local Cassandra 5.0.9: atomic, and it catches two deliberately broken versions. The run on our cluster follows. (chat-infra) |

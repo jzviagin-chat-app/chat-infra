@@ -1,0 +1,309 @@
+# Stress test of the phase 9 inbox write (docs/PLAN.md 5.1): the device's next number and the message
+# are written in ONE conditional batch on the device's inbox partition:
+#   BEGIN BATCH
+#     UPDATE inbox SET last_seq = N+1 WHERE device_id = d IF last_seq = N   -- (IF last_seq = null: new device)
+#     INSERT INTO inbox (device_id, inbox_seq, msg_id, ...) VALUES (d, N+1, ...)
+#   APPLY BATCH
+# A lost race returns [applied] = false and must write NOTHING; the writer retries with the new last_seq.
+#
+# Two timed runs: HOT (many writers on one device: every attempt races) and MANY (one device per writer).
+# Checks after each run: numbers exactly 1..N per device (no duplicates, no holes), every message exactly once
+# at the number its writer was told, last_seq = highest number, and a reader that ran during the run never saw
+# a number without its message. Summary per run + verdict ATOMIC OK / ATOMIC FAILED.
+#
+# Uses a scratch table (chat.test_inbox_atomic, dropped at the end); real tables are not touched.
+# Limit: our Cassandra is one node (replication 1). This proves the batch's all-or-nothing behaviour and the
+# retry logic on Cassandra 5.0.9, not multi-node Paxos behaviour (the same mechanism, documented).
+#
+# NOT in k8s/, so Argo CD does not run it. Start it by hand (lb VM):
+#   kubectl -n chat-db delete pod cassandra-inbox-atomic-test --ignore-not-found
+#   kubectl apply -f https://raw.githubusercontent.com/jzviagin-chat-app/chat-infra/main/manual/cassandra-inbox-atomic-test.yaml
+#   kubectl -n chat-db logs -f cassandra-inbox-atomic-test
+# Takes ~21 minutes with the defaults (env below: writers and seconds per run).
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: cassandra-inbox-atomic-test
+  namespace: chat-db
+data:
+  test.py: |
+    import os, random, statistics, threading, time, uuid
+    from datetime import datetime, timezone
+    from cassandra import ConsistencyLevel, WriteTimeout, ReadTimeout, OperationTimedOut
+    from cassandra.auth import PlainTextAuthProvider
+    from cassandra.cluster import Cluster, ExecutionProfile, EXEC_PROFILE_DEFAULT, NoHostAvailable
+    from cassandra.policies import RoundRobinPolicy
+    from cassandra.query import BatchStatement
+
+    HOST = os.environ.get("CASSANDRA_HOST", "cassandra.chat-db.svc.cluster.local")
+    HOT_WRITERS = int(os.environ.get("HOT_WRITERS", "50"))
+    HOT_SECONDS = int(os.environ.get("HOT_SECONDS", "600"))
+    MANY_WRITERS = int(os.environ.get("MANY_WRITERS", "50"))
+    MANY_SECONDS = int(os.environ.get("MANY_SECONDS", "600"))
+    TABLE = "chat.test_inbox_atomic"
+    # Errors after which we don't know whether the batch was applied.
+    UNKNOWN = (WriteTimeout, OperationTimedOut, NoHostAvailable)
+    COUNT_LOCK = threading.Lock()   # the writers share the timeout counters
+
+    profile = ExecutionProfile(
+        load_balancing_policy=RoundRobinPolicy(),
+        consistency_level=ConsistencyLevel.LOCAL_QUORUM,
+        serial_consistency_level=ConsistencyLevel.LOCAL_SERIAL,
+        request_timeout=30,
+    )
+    cluster = Cluster([HOST], port=9042, protocol_version=5,
+                      auth_provider=PlainTextAuthProvider("admin", os.environ["ADMIN_PASSWORD"]),
+                      execution_profiles={EXEC_PROFILE_DEFAULT: profile})
+
+    # Brand-new pods are blocked by the network policy for a few seconds: retry.
+    for attempt in range(30):
+        try:
+            session = cluster.connect()
+            break
+        except Exception as e:
+            if attempt == 29:
+                raise
+            print("waiting for Cassandra...", type(e).__name__, flush=True)
+            time.sleep(2)
+
+    session.execute(f"DROP TABLE IF EXISTS {TABLE}")
+    # inbox_by_device's columns (manual/cassandra-schema.yaml) + the static last_seq of the phase 9 design.
+    session.execute(f"""
+        CREATE TABLE {TABLE} (
+          device_id        uuid,
+          inbox_seq        bigint,
+          last_seq         bigint STATIC,
+          msg_id           uuid,
+          conv_id          uuid,
+          sender_user_id   uuid,
+          sender_device_id uuid,
+          payload          blob,
+          created_at       timestamp,
+          PRIMARY KEY ((device_id), inbox_seq)
+        ) WITH default_time_to_live = 2592000
+          AND gc_grace_seconds = 10800
+          AND compaction = {{'class': 'TimeWindowCompactionStrategy',
+                             'compaction_window_unit': 'DAYS', 'compaction_window_size': 1}}""")
+
+    upd_next = session.prepare(f"UPDATE {TABLE} SET last_seq = ? WHERE device_id = ? IF last_seq = ?")
+    upd_first = session.prepare(f"UPDATE {TABLE} SET last_seq = 1 WHERE device_id = ? IF last_seq = null")
+    ins = session.prepare(f"INSERT INTO {TABLE} (device_id, inbox_seq, msg_id, conv_id, sender_user_id,"
+                          f" sender_device_id, payload, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)")
+    # SERIAL reads see the latest committed transaction (and finish one that is half done).
+    sel_last = session.prepare(f"SELECT last_seq FROM {TABLE} WHERE device_id = ? LIMIT 1")
+    sel_last.consistency_level = ConsistencyLevel.LOCAL_SERIAL
+    sel_row = session.prepare(f"SELECT msg_id FROM {TABLE} WHERE device_id = ? AND inbox_seq = ?")
+    sel_row.consistency_level = ConsistencyLevel.LOCAL_SERIAL
+    sel_all = session.prepare(f"SELECT inbox_seq, msg_id FROM {TABLE} WHERE device_id = ?")
+    sel_all.fetch_size = 5000
+
+    def read_serial(stmt, args):
+        while True:
+            try:
+                return session.execute(stmt, args).one()
+            except (ReadTimeout, OperationTimedOut, NoHostAvailable):
+                time.sleep(0.2)
+
+    def current_last_seq(dev):
+        row = read_serial(sel_last, [dev])
+        return row.last_seq if row else None
+
+    def write_message(dev, msg_id, stats):
+        """Writes one message into the device's inbox. Returns (its number, lost races)."""
+        lost = 0
+        cur = current_last_seq(dev)
+        while True:
+            n = 1 if cur is None else cur + 1
+            batch = BatchStatement(serial_consistency_level=ConsistencyLevel.LOCAL_SERIAL)
+            if cur is None:
+                batch.add(upd_first, [dev])
+            else:
+                batch.add(upd_next, [n, dev, cur])
+            batch.add(ins, [dev, n, msg_id, CONV, SENDER_USER, SENDER_DEVICE, PAYLOAD,
+                            datetime.now(timezone.utc)])
+            try:
+                rs = session.execute(batch)
+                if rs.was_applied:
+                    return n, lost
+            except UNKNOWN:
+                # Outcome unknown: a SERIAL read finishes any half-done transaction, then we look.
+                with COUNT_LOCK:
+                    stats["timeouts"] += 1
+                row = read_serial(sel_row, [dev, n])
+                if row is not None and row.msg_id == msg_id:
+                    with COUNT_LOCK:
+                        stats["timeouts_applied"] += 1
+                    return n, lost
+            lost += 1
+            cur = current_last_seq(dev)
+
+    CONV, SENDER_USER, SENDER_DEVICE = uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
+    PAYLOAD = os.urandom(200)   # about one short encrypted text message
+
+    def pct(values, p):
+        return values[min(len(values) - 1, int(len(values) * p))]
+
+    def run(name, writers, seconds, device_for_writer):
+        applied = {}            # device -> {number: msg_id}, as told to the writers
+        told_twice = []         # (device, number) given to two writers: must never happen
+        lat, lost_per_msg = [], []
+        stats = {"timeouts": 0, "timeouts_applied": 0, "reader_checks": 0}
+        reader_bad = []
+        lock = threading.Lock()
+        stop = time.monotonic() + seconds
+        devices = sorted({device_for_writer(w) for w in range(writers)})
+
+        def writer(w):
+            dev = device_for_writer(w)
+            while time.monotonic() < stop:
+                msg_id = uuid.uuid4()
+                t0 = time.perf_counter()
+                n, lost = write_message(dev, msg_id, stats)
+                ms = (time.perf_counter() - t0) * 1000
+                with lock:
+                    seqs = applied.setdefault(dev, {})
+                    if n in seqs:
+                        told_twice.append((dev, n))
+                    seqs[n] = msg_id
+                    lat.append(ms)
+                    lost_per_msg.append(lost)
+
+        def reader():
+            # A number must never exist without its message.
+            while time.monotonic() < stop:
+                dev = random.choice(devices)
+                last = current_last_seq(dev)
+                if last is None:
+                    continue
+                row = read_serial(sel_row, [dev, last])
+                with lock:
+                    stats["reader_checks"] += 1
+                    if row is None:
+                        reader_bad.append((dev, last))
+
+        def progress():
+            start = time.monotonic()
+            while time.monotonic() < stop:
+                time.sleep(30)
+                with lock:
+                    done, lost = len(lat), sum(lost_per_msg)
+                el = time.monotonic() - start
+                print(f"  [{el:4.0f} s] {done} messages ({done / el:.0f}/s), lost races {lost},"
+                      f" timeouts {stats['timeouts']}, reader checks {stats['reader_checks']}", flush=True)
+
+        print(f"\n=== {name}: {writers} writers, {len(devices)} device(s), {seconds} s", flush=True)
+        started = time.perf_counter()
+        ts = [threading.Thread(target=writer, args=(w,)) for w in range(writers)]
+        ts += [threading.Thread(target=reader), threading.Thread(target=progress, daemon=True)]
+        for t in ts: t.start()
+        for t in ts[:-1]: t.join()
+        secs = time.perf_counter() - started
+
+        # What is really stored, compared with what the writers were told.
+        rows_total, dupes, holes, wrong_msg, msg_twice, wrong_last = 0, 0, 0, [], 0, []
+        for dev in devices:
+            want = applied.get(dev, {})
+            got = {}
+            for r in session.execute(sel_all, [dev]):
+                got[r.inbox_seq] = r.msg_id
+            rows_total += len(got)
+            top = max(got) if got else 0
+            holes += top - len(got)                       # numbers below the top with no row
+            dupes += len(got) - len(set(got.values()))    # a message stored under two numbers
+            for n, m in want.items():
+                if got.get(n) != m:
+                    wrong_msg.append((dev, n, m, got.get(n)))
+            extra = set(got) - set(want)                  # rows nobody was told about (a lost race that wrote)
+            wrong_msg += [(dev, n, None, got[n]) for n in sorted(extra)]
+            last = current_last_seq(dev)
+            if (last or 0) != top:
+                wrong_last.append((dev, last, top))
+        told = sum(len(v) for v in applied.values())
+
+        lat.sort()
+        if not lat:
+            print(f"--- {name}: no message was written in {seconds} s")
+            return False
+        checks = [
+            ("rows stored = messages applied", rows_total == told, f"{rows_total} / {told}"),
+            ("no number given to two writers", not told_twice, f"{len(told_twice)}"),
+            ("numbers exactly 1..N per device (no holes)", holes == 0, f"holes {holes}"),
+            ("every message stored once (no duplicates)", dupes == 0, f"duplicates {dupes}"),
+            ("every message at the number its writer was told", not wrong_msg, f"mismatches {len(wrong_msg)}"),
+            ("last_seq = highest number", not wrong_last, f"wrong {len(wrong_last)}"),
+            ("reader never saw a number without its message", not reader_bad,
+             f"{len(reader_bad)} of {stats['reader_checks']} checks"),
+        ]
+        print(f"--- {name} summary")
+        print(f"  messages: {told} in {secs:.0f} s  ->  {told / secs:.1f} messages/second")
+        print(f"  latency ms: median {statistics.median(lat):.0f}, p95 {pct(lat, 0.95):.0f},"
+              f" p99 {pct(lat, 0.99):.0f}, max {lat[-1]:.0f}")
+        print(f"  lost races: {sum(lost_per_msg)} total, {statistics.mean(lost_per_msg):.1f} per message,"
+              f" max {max(lost_per_msg)}")
+        print(f"  timeouts (outcome unknown, resolved by a SERIAL read): {stats['timeouts']}"
+              f" (of which applied: {stats['timeouts_applied']})")
+        for label, ok, detail in checks:
+            print(f"  {'PASS' if ok else 'FAIL'}  {label}: {detail}")
+        for ex in (told_twice[:3] + wrong_msg[:5] + wrong_last[:3] + reader_bad[:3]):
+            print(f"    example: {ex}")
+        return all(ok for _, ok, _ in checks)
+
+    hot = uuid.uuid4()
+    many = [uuid.uuid4() for _ in range(MANY_WRITERS)]
+    ok = run("HOT: every writer on the same device", HOT_WRITERS, HOT_SECONDS, lambda w: hot)
+    ok &= run("MANY: one device per writer", MANY_WRITERS, MANY_SECONDS, lambda w: many[w])
+
+    session.execute(f"DROP TABLE {TABLE}")
+    cluster.shutdown()
+    print("\nATOMIC OK" if ok else "\nATOMIC FAILED (see FAIL lines and examples above)")
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: cassandra-inbox-atomic-test
+  namespace: chat-db
+  labels:
+    app: cassandra-inbox-atomic-test
+spec:
+  restartPolicy: Never
+  nodeSelector:
+    role: worker # run the client on another VM, like chat-service will
+  volumes:
+    - name: test
+      configMap:
+        name: cassandra-inbox-atomic-test
+  containers:
+    - name: test
+      image: python:3.11-slim
+      command: ["bash", "-c"]
+      args:
+        - |
+          set -euo pipefail
+          echo "installing the Cassandra driver..."
+          CASS_DRIVER_NO_EXTENSIONS=1 pip install --quiet --no-cache-dir --disable-pip-version-check \
+            cassandra-driver==3.29.2 2>&1 | grep -v "Running pip as the 'root' user" || true
+          python -u /test/test.py
+      env:
+        - name: ADMIN_PASSWORD
+          valueFrom:
+            secretKeyRef:
+              name: cassandra-credentials
+              key: ADMIN_PASSWORD
+        # Writers and duration of each run (defaults: 50 writers, 10 minutes each).
+        - name: HOT_WRITERS
+          value: "50"
+        - name: HOT_SECONDS
+          value: "600"
+        - name: MANY_WRITERS
+          value: "50"
+        - name: MANY_SECONDS
+          value: "600"
+      volumeMounts:
+        - name: test
+          mountPath: /test
+      resources:
+        requests:
+          cpu: 100m
+          memory: 128Mi
+        limits:
+          memory: 512Mi
