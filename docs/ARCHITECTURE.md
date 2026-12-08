@@ -4,7 +4,7 @@ The current shape of the whole system: which services exist, what each owns, how
 and the conventions every repo follows. **Keep it true:** when a change alters anything here, update this file
 in the same task (and add a row to the change log in `PLAN.md`). Plans and phases live in `PLAN.md`.
 
-Last updated: 2026-12-07 (HAProxy access logs with traceparent).
+Last updated: 2026-12-08 (the mobile app sends traceparent).
 
 ---
 
@@ -15,7 +15,7 @@ Last updated: 2026-12-07 (HAProxy access logs with traceparent).
 | `chat-infra` | Terraform (Oracle Cloud), Kubernetes manifests (`k8s/`, deployed by Argo CD), hand-run jobs (`manual/`), **all system docs (`docs/`)**, the shared Claude Code workflow plugin (`plugins/chat-workflow/`) | live |
 | `auth-service` | Phone + SMS-code signup/login, devices, tokens. Python 3.14 / async FastAPI / Postgres | live: sign-up/login (`otp/request`, `otp/verify`, `register`), sessions (`token/refresh`, `logout`, `devices`), `jwks.json`; traces and metrics |
 | `chat-service` | WebSocket messaging. Will use the same stack as auth-service | placeholder (echo server) |
-| `mobile-app` | The phone app (Expo / React Native + TypeScript). The real app's foundation; first feature: login | login and session (phase 8 steps 2–3): SMS code sign-in and registration against auth-service, signed in across restarts with token refresh, the devices list (remove other devices), sign-out; CI. Expo SDK 58, Expo Router, MobX + TanStack Query |
+| `mobile-app` | The phone app (Expo / React Native + TypeScript). The real app's foundation; first feature: login | login and session (phase 8 steps 2–3): SMS code sign-in and registration against auth-service, signed in across restarts with token refresh, the devices list (remove other devices), sign-out; a W3C traceparent on every auth-service call (phase 8 step 4); CI. Expo SDK 58, Expo Router, MobX + TanStack Query |
 
 `main` is protected everywhere: changes arrive only through pull requests, admins included.
 
@@ -182,8 +182,9 @@ The socket is held by the **gateway**, a separate module of chat-service for now
   Alloy ships them to Loki (`{app="auth"} | json`). **Never log** OTP codes, tokens, passwords, full phone numbers.
 - **Traces:** OpenTelemetry to `alloy.observability.svc:4317` (gRPC) / `:4318` (HTTP). auth-service sends
   traces (live): one per request, with spans for each Postgres query, Redis command and outgoing HTTP call;
-  log lines inside a request carry `trace_id` and `span_id`. W3C `traceparent` propagation across services
-  (HTTP, WebSocket, Redis messages) stays planned (chat-service, phase 9). HAProxy records no spans
+  log lines inside a request carry `trace_id` and `span_id`. The mobile app sends a W3C `traceparent` (flag `01`)
+  on every call to auth-service, which continues the trace (live); the app's own span isn't recorded yet.
+  Propagation between services (HTTP, WebSocket, Redis messages) stays planned (chat-service, phase 9). HAProxy records no spans
   (HAProxy 3.2, no OpenTelemetry built in); it logs each request's `traceparent` value (§2).
 - **Metrics:** each service serves Prometheus metrics at `GET /metrics` (root path, not routed by the ingress)
   and its pod template carries the `prometheus.io/scrape|port|path` annotations; Prometheus scrapes every 60 s.
