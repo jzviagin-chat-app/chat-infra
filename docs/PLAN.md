@@ -401,8 +401,8 @@ Full detail: `auth-service/README.md`. Decided on 2026-10-12/13:
 | 4 | Observability: buckets + IAM user (Terraform), Loki, Tempo, Prometheus, Grafana, Alloy | ✅ done (verify objects appear in `chat-logs`; watch request counts) |
 | 5 | Postgres for auth + nightly backups | ✅ done (restore drill passed) |
 | 6 | Cassandra for chat | ✅ done (restore drill passed) |
-| **7** | **Production auth-service** | 🔨 in progress: steps 1–7 and 9 ✅; step 8 = phase 8 (mobile app), step 10 (QR linking) later |
-| **8** | **Mobile app foundation** (first feature: login) | 🔨 steps 1–3 ✅ (design, skeleton, CI, login, session); step 4 (end-to-end trace) next |
+| **7** | **Production auth-service** | 🔨 in progress: steps 1–7 and 9 ✅; step 8 ✅ (= phase 8, mobile app), step 10 (QR linking) later |
+| **8** | **Mobile app foundation** (first feature: login) | ✅ steps 1–4 (design, skeleton, CI, login, session, end-to-end trace) |
 | 9 | Real chat-service messaging | ⏳ |
 | 10+ | Later items (section 8) | ⏳ |
 
@@ -502,7 +502,9 @@ Build steps (each agreed with the owner and merged before the next; detail in `m
    - The devices screen (primary only; for now a "Devices" button on the home screen, later Settings →
      Linked devices): name, type, "This phone", last used; remove any device but this phone, after a
      confirmation (`DELETE /auth/devices/{id}`).
-4. End-to-end check: one login traced app → ingress → auth → Postgres in Grafana.
+4. ✅ End-to-end check: every auth-service call carries the app's `traceparent`; one id finds HAProxy's
+   access-log line, auth's trace in Tempo (Postgres / Redis / SMS spans) and auth's log lines (verified on
+   production 2026-12-07). The app's own span: "Mobile app observability" (§8).
 
 ### Phase 9: Real chat-service
 - JWT validation through JWKS.
@@ -563,7 +565,7 @@ Build steps (each agreed with the owner and merged before the next; detail in `m
   masked app logs, and traces that continue into the backend (`traceparent` on API calls: app → ingress →
   auth in Grafana). Free only; never tokens, codes or full phone numbers. To decide then: our own stack
   (needs a public, rate-limited Alloy/OTLP endpoint through the ingress: an infra change) or a hosted crash
-  reporter with a hard-capped free tier. The `traceparent` part comes earlier, in phase 8 step 4.
+  reporter with a hard-capped free tier. The `traceparent` part is done (phase 8 step 4); what's left is the app's own spans, errors and logs.
 
 ---
 
@@ -603,3 +605,4 @@ Build steps (each agreed with the owner and merged before the next; detail in `m
 | 2026-12-07 | **k3s version pinned.** The setup scripts installed k3s without a version, so VMs got the newest k3s on the day they were created: the workers created on 2026-12-06 got v1.37.3+k3s1 while lb / ops run v1.36.4+k3s1 (an agent newer than the server is not supported). New Terraform variable `k3s_version` (`v1.36.4+k3s1`) used by `server.yaml` and `agent.yaml`; the 2 workers downgraded in place to v1.36.4+k3s1. To upgrade k3s later: change `k3s_version`, then upgrade the running nodes, lb first. (chat-infra) |
 | 2026-12-07 | mobile-app points release builds at the new host `jzviagin-chat-app.158-178-250-154.sslip.io` (`.env.production`). First test of the restored cluster from the app: an SMS sign-in on the owner's phone against prod worked (real SMS, code verified, signed in), so the restored SMS key, OTP pepper and JWT signing key are good. (mobile-app#10) |
 | 2026-12-07 | HAProxy access logs: one line per request on stdout (HelmChart `controller.config` `syslog-server`, cloud-init + live manifest) with the request's `traceparent` captured (`haproxy.org/request-capture` in `k8s/ingress.yaml`), shipped to Loki by Alloy. For phase 8 step 4: a trace id from the app finds HAProxy's line too, also for requests HAProxy answered itself (429/503). HAProxy spans (OpenTelemetry filter: HAProxy 3.4+ and a custom build; ours is 3.2 without it) not now. (chat-infra) |
+| 2026-12-08 | Phase 8 step 4 done: the mobile app sends a W3C `traceparent` (new id per request, flag `01`, ids from `expo-crypto`) on every auth-service call; development builds log each call's trace id. Verified on production: 7 calls each found by trace id in HAProxy's line, Tempo and auth's logs. The app's own span comes with "Mobile app observability". (mobile-app#11) |
