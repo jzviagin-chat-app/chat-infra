@@ -20,10 +20,11 @@ cassandra-0 pod: [cassandra] + [backup sidecar] ── 00:45 UTC nightly: snapsh
 | One-time setup (users, keyspace) | `manual/cassandra-setup.yaml` |
 | Tables | `manual/cassandra-schema.yaml` |
 | Numbering benchmark | `manual/cassandra-seq-bench.yaml` |
+| Inbox write stress test (phase 9 design) | `manual/cassandra-inbox-atomic-test.yaml` |
 | Restore drill | `manual/cassandra-restore-test.yaml` |
 
 `manual/` files are never run by Argo CD. Run them by hand from the lb VM. Each file's header has the commands.
-Files with a ConfigMap inside (schema, bench) use `kubectl apply -f`; the others use `kubectl create -f`.
+Files with a ConfigMap inside (schema, bench, inbox test) use `kubectl apply -f`; the others use `kubectl create -f`.
 To run one again, delete its finished pod first: `kubectl -n chat-db delete pod <name>`.
 
 ## Settings
