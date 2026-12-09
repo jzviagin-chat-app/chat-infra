@@ -21,10 +21,11 @@ cassandra-0 pod: [cassandra] + [backup sidecar] ── 00:45 UTC nightly: snapsh
 | Tables | `manual/cassandra-schema.yaml` |
 | Numbering benchmark | `manual/cassandra-seq-bench.yaml` |
 | Inbox write stress test (phase 9 design) | `manual/cassandra-inbox-atomic-test.yaml` |
+| Inbox restart / expiry test (phase 9 design) | `manual/cassandra-inbox-expiry-test.yaml` |
 | Restore drill | `manual/cassandra-restore-test.yaml` |
 
 `manual/` files are never run by Argo CD. Run them by hand from the lb VM. Each file's header has the commands.
-Files with a ConfigMap inside (schema, bench, inbox test) use `kubectl apply -f`; the others use `kubectl create -f`.
+Files with a ConfigMap inside (schema, bench, inbox tests) use `kubectl apply -f`; the others use `kubectl create -f`.
 To run one again, delete its finished pod first: `kubectl -n chat-db delete pod <name>`.
 
 ## Settings
@@ -54,7 +55,7 @@ Useful: `DESCRIBE KEYSPACE chat;`, `SELECT * FROM chat.<table> LIMIT 10;`, `exit
 | Table | Key | Notes |
 |---|---|---|
 | `inbox_by_device` | device → inbox_seq | 30-day TTL + TimeWindowCompaction: rows expire, nothing deletes them one by one |
-| `device_inbox_seq` | device | last inbox number handed out (lightweight transactions) |
+| `device_inbox_seq` | device | unused since 2026-12-09 (the inbox's static `last_seq` + `inbox_id` replace it; drop in phase 9) |
 | `messages_by_conversation` | (conversation, month) → seq desc | full history |
 | `conversation_seq` | conversation | last history number handed out |
 | `user_conversations` | user → conversation | chat list |
@@ -72,14 +73,15 @@ fighting over one device, 0 duplicates.
 **Revised (2026-11-20, not built yet):** inbox numbers are taken in the same atomic write as the inbox row, so a
 number never exists without its message (the old counter-first order could lose messages; `PLAN.md` §5.1):
 ```sql
--- inbox_by_device gets:  last_seq bigint STATIC   (one value per device partition)
+-- inbox_by_device gets:  last_seq bigint STATIC, inbox_id uuid STATIC   (one value each per device partition)
 BEGIN BATCH
-  UPDATE inbox_by_device SET last_seq = 7 WHERE device_id = ? IF last_seq = 6;
+  UPDATE inbox_by_device SET last_seq = 7, inbox_id = ? WHERE device_id = ? IF last_seq = 6 AND inbox_id = ?;
   INSERT INTO inbox_by_device (device_id, inbox_seq, msg_id, ...) VALUES (?, 7, ?, ...);
-APPLY BATCH;   -- conflict: retry with the next number
+APPLY BATCH;   -- conflict: the reply carries the current last_seq / inbox_id; retry with the next number
+-- after expiry (no last_seq): IF last_seq = null → last_seq = 1 and a new random inbox_id (a new inbox)
 ```
-`device_inbox_seq` stays as a never-expiring copy, read only when the static value has expired with the rows.
-To test before phase 9: atomicity under contention, speed, expiry + TimeWindowCompaction with the static column.
+Tested: `manual/cassandra-inbox-atomic-test.yaml` (atomicity, speed) and `manual/cassandra-inbox-expiry-test.yaml`
+(restart after expiry); results and rules in `PLAN.md` §5.1.
 Conversation numbers keep the counter row (display order only).
 
 ## Backups

@@ -250,7 +250,7 @@ Each service owns its own database. No service reads another service's DB.
 
 ### 5.1 Chat data model
 The final tables are in `manual/cassandra-schema.yaml` and described in `docs/CASSANDRA.md`. On top of the
-sketch below they add `device_inbox_seq` and `conversation_seq` (number counters) and `devices_by_user`
+sketch below they add `device_inbox_seq` (unused since 2026-12-09, see below) and `conversation_seq` (number counters) and `devices_by_user`
 (chat-service's own list of each user's devices, so it never reads auth's database).
 ```sql
 -- Per-device inbox: append + cursor + bulk expiry
@@ -299,8 +299,20 @@ Rules:
   `last_seq` **static** column): "set `last_seq` from N to N+1 IF it is still N" + insert row N+1 with the
   message; on conflict retry with the next number. A number never exists without its message: no holes, so
   devices never skip.
-  - The static value expires with the rows (30 days after the device's last message). `device_inbox_seq`
-    stays as a never-expiring copy, updated after each insert, read only when the static value is gone.
+  - **Restart after expiry: a new inbox, no backup counter (decided 2026-12-09).** The planned backup
+    (`device_inbox_seq`, written after each insert) could disagree with the inbox: ahead → a number that never
+    gets a message, devices wait forever; behind → a number used twice, the device thinks it already has it and
+    the message is lost. Instead a second static column `inbox_id` (uuid). Every batch sets both `last_seq` and
+    `inbox_id` with the message TTL and checks both (`IF last_seq = N AND inbox_id = I`). Both expire 30 days after
+    the last message, the same second as the newest message (same batch), so the old inbox is empty when they
+    are gone. The next writer then starts a new inbox: `IF last_seq = null` → `last_seq = 1`, a new random
+    `inbox_id`, message 1; racing writers: one wins, the others' ids never exist, they continue in the winner's
+    inbox (a lost race returns the current `last_seq` and `inbox_id`).
+    - Rules: every write to an inbox partition is a conditional batch (no plain writes: they would break the
+      Paxos ordering). The device sends its `inbox_id` with every fetch; a different id → reset its cursor to 0;
+      "no inbox" → keep waiting. A device offline > 30 days lost the expired messages anyway (the TTL); the new
+      id tells it to resync from history.
+    - Nothing is kept forever, so TimeWindowCompaction deletes expired files completely (checked: below).
   - **To test before phase 9** (a manual job, like the phase 6 benchmark): atomicity under contention, speed
     with the message inside the transaction, expiry and TimeWindowCompaction with the static column.
     - Atomicity + speed: `manual/cassandra-inbox-atomic-test.yaml` (HOT: 50 writers on 1 device; MANY: 50 writers
@@ -308,8 +320,20 @@ Rules:
       its writer was told, `last_seq` = top, and a reader that never sees a number without its message. Dry run
       on a local Cassandra 5.0.9 (60 s each, 2026-12-08): ATOMIC OK; HOT 238 msg/s (median 93 ms, p99 1.4 s),
       MANY 1,146 msg/s (median 39 ms); two deliberately broken versions (number and message written separately;
-      a lost race still writing its row) were both caught. On our cluster: result pending.
-    - Expiry and TimeWindowCompaction: not yet.
+      a lost race still writing its row) were both caught. **On our cluster (2026-12-08): ATOMIC OK.** HOT 51,036
+      messages, 85 msg/s, median 303 ms, p99 4.3 s, 3.2 lost races per message, 290 timeouts (all in the first
+      2.5 min, all resolved by a SERIAL read, none had been applied); MANY 423,342 messages, 705 msg/s, median
+      57 ms, p99 369 ms; 0 duplicates, holes, misplaced messages or numbers without their message.
+    - Restart and expiry: `manual/cassandra-inbox-expiry-test.yaml` (short TTLs): STRESS (50 writers, 1 device,
+      one inbox), RESTART (inbox expired, 50 writers at once → exactly one new inbox), CHURN (bursts with
+      silences around the TTL: the inbox expires and restarts many times, writes land at the moment of expiry,
+      a simulated device reads through all of it). Dry run on a local Cassandra 5.0.9 (2026-12-09): RESTART OK;
+      CHURN 13 inboxes, 3,675 messages, the device received all of them, once, in order. Two deliberately broken
+      versions were caught (a loser keeping its own new inbox: 5 inbox ids; a device not resetting its cursor:
+      1,389 of 1,896 messages missed). On our cluster: result pending.
+    - TimeWindowCompaction (local, 1-minute windows, TTL 30 s): expired files were deleted completely (3 → 0
+      files, 0 bytes), also with no other traffic. TWCS looks for expired files every 10 min by default
+      (`expired_sstable_check_frequency_seconds`), fine with a 30-day TTL.
   - Known costs: one LWT per recipient device (a slow ✓ for big groups), contention on one busy device,
     timeouts with an unknown result (a retry must find out whether the row exists: `msg_id` dedup, §7).
   - Conversation numbers (`conversation_seq`) keep the counter row: they only order the display, and a gap
@@ -614,3 +638,4 @@ Build steps (each agreed with the owner and merged before the next; detail in `m
 | 2026-12-07 | HAProxy access logs: one line per request on stdout (HelmChart `controller.config` `syslog-server`, cloud-init + live manifest) with the request's `traceparent` captured (`haproxy.org/request-capture` in `k8s/ingress.yaml`), shipped to Loki by Alloy. For phase 8 step 4: a trace id from the app finds HAProxy's line too, also for requests HAProxy answered itself (429/503). HAProxy spans (OpenTelemetry filter: HAProxy 3.4+ and a custom build; ours is 3.2 without it) not now. (chat-infra) |
 | 2026-12-08 | Phase 8 step 4 done: the mobile app sends a W3C `traceparent` (new id per request, flag `01`, ids from `expo-crypto`) on every auth-service call; development builds log each call's trace id. Verified on production: 7 calls each found by trace id in HAProxy's line, Tempo and auth's logs. The app's own span comes with "Mobile app observability". (mobile-app#11) |
 | 2026-12-08 | Stress test of the phase 9 inbox write (`last_seq` N→N+1 + the message in one conditional batch): `manual/cassandra-inbox-atomic-test.yaml`, a manual job like the phase 6 benchmark (scratch table, dropped at the end). Dry run on a local Cassandra 5.0.9: atomic, and it catches two deliberately broken versions. The run on our cluster follows. (chat-infra) |
+| 2026-12-09 | Inbox restart design: `device_inbox_seq` (a backup counter written separately, which could be ahead → a permanent hole, or behind → a reused number and a lost message) replaced by a second static column `inbox_id`; both expire with the messages, and after expiry the next writer starts a new inbox (new id, number 1); devices send their inbox id and reset their cursor on a mismatch. New test `manual/cassandra-inbox-expiry-test.yaml` (local dry run: RESTART OK, 2 broken versions caught; TWCS deletes expired files). Atomic test on our cluster: ATOMIC OK (HOT 85 msg/s, MANY 705 msg/s). `device_inbox_seq` unused (drop it in phase 9's schema change). (chat-infra) |
