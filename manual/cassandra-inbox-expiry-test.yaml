@@ -1,0 +1,436 @@
+# Test of the phase 9 inbox RESTART design (docs/PLAN.md 5.1): each device's inbox partition has two static
+# columns, last_seq (bigint) and inbox_id (uuid), rewritten by every conditional batch with the message TTL:
+#   BEGIN BATCH
+#     UPDATE inbox USING TTL t SET last_seq = N+1, inbox_id = I WHERE device_id = d IF last_seq = N AND inbox_id = I
+#     INSERT INTO inbox (device_id, inbox_seq, row_inbox, msg_id, ...) VALUES (d, N+1, I, ...) USING TTL t
+#   APPLY BATCH
+# When they have expired (TTL after the last message, together with the newest message), the next writer starts
+# a NEW inbox: IF last_seq = null -> last_seq = 1, a new random inbox_id, message 1. A device sends its inbox_id
+# with each fetch; on a mismatch it resets its cursor to 0.
+#
+# Short TTLs (seconds instead of 30 days) make expiry happen during the test. Scenarios:
+#   1 STRESS     50 writers on 1 device, no expiry: numbers 1..N, one inbox_id, atomic (like the atomic test)
+#   2 RESTART    5 messages, wait until they expired, then 50 writers at the same instant: exactly one new inbox
+#   3 CHURN      bursts of writes with silences just around the TTL, so the inbox expires and restarts
+#                many times, often while writers are mid-write; a simulated device reads through all of it
+# Checks per scenario print PASS/FAIL; the pod ends with RESTART OK / RESTART FAILED.
+# Uses a scratch table (chat.test_inbox_expiry, dropped at the end); real tables are not touched.
+# Limit: our Cassandra is one node (replication 1).
+#
+# NOT in k8s/, so Argo CD does not run it. Start it by hand (lb VM):
+#   kubectl -n chat-db delete pod cassandra-inbox-expiry-test --ignore-not-found
+#   kubectl apply -f https://raw.githubusercontent.com/jzviagin-chat-app/chat-infra/main/manual/cassandra-inbox-expiry-test.yaml
+#   kubectl -n chat-db logs -f cassandra-inbox-expiry-test
+# Takes ~7 minutes with the defaults.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: cassandra-inbox-expiry-test
+  namespace: chat-db
+data:
+  test.py: |
+    import os, random, statistics, threading, time, uuid
+    from datetime import datetime, timezone
+    from cassandra import ConsistencyLevel, WriteTimeout, ReadTimeout, OperationTimedOut
+    from cassandra.auth import PlainTextAuthProvider
+    from cassandra.cluster import Cluster, ExecutionProfile, EXEC_PROFILE_DEFAULT, NoHostAvailable
+    from cassandra.policies import RoundRobinPolicy
+    from cassandra.query import BatchStatement
+
+    HOST = os.environ.get("CASSANDRA_HOST", "cassandra.chat-db.svc.cluster.local")
+    STRESS_SECONDS = int(os.environ.get("STRESS_SECONDS", "120"))
+    CHURN_SECONDS = int(os.environ.get("CHURN_SECONDS", "180"))
+    CHURN_TTL = int(os.environ.get("CHURN_TTL", "4"))        # seconds of silence after which an inbox expires
+    LONG_TTL = 3600                                         # "doesn't expire during this test"
+    TABLE = "chat.test_inbox_expiry"
+    UNKNOWN = (WriteTimeout, OperationTimedOut, NoHostAvailable)   # outcome of the write unknown
+
+    profile = ExecutionProfile(
+        load_balancing_policy=RoundRobinPolicy(),
+        consistency_level=ConsistencyLevel.LOCAL_QUORUM,
+        serial_consistency_level=ConsistencyLevel.LOCAL_SERIAL,
+        request_timeout=30,
+    )
+    cluster = Cluster([HOST], port=9042, protocol_version=5,
+                      auth_provider=PlainTextAuthProvider("admin", os.environ["ADMIN_PASSWORD"]),
+                      execution_profiles={EXEC_PROFILE_DEFAULT: profile})
+    for attempt in range(30):        # brand-new pods are blocked by the network policy for a few seconds
+        try:
+            session = cluster.connect()
+            break
+        except Exception as e:
+            if attempt == 29:
+                raise
+            print("waiting for Cassandra...", type(e).__name__, flush=True)
+            time.sleep(2)
+
+    session.execute(f"DROP TABLE IF EXISTS {TABLE}")
+    session.execute(f"""
+        CREATE TABLE {TABLE} (
+          device_id  uuid,
+          inbox_seq  bigint,
+          last_seq   bigint STATIC,
+          inbox_id   uuid STATIC,
+          row_inbox  uuid,          -- the inbox this message belongs to
+          msg_id     uuid,
+          payload    blob,
+          created_at timestamp,
+          PRIMARY KEY ((device_id), inbox_seq)
+        ) WITH default_time_to_live = 60
+          AND gc_grace_seconds = 60
+          AND compaction = {{'class': 'TimeWindowCompactionStrategy',
+                             'compaction_window_unit': 'MINUTES', 'compaction_window_size': 1}}""")
+
+    upd_next = session.prepare(f"UPDATE {TABLE} USING TTL ? SET last_seq = ?, inbox_id = ?"
+                               f" WHERE device_id = ? IF last_seq = ? AND inbox_id = ?")
+    upd_new = session.prepare(f"UPDATE {TABLE} USING TTL ? SET last_seq = 1, inbox_id = ?"
+                              f" WHERE device_id = ? IF last_seq = null")
+    ins = session.prepare(f"INSERT INTO {TABLE} (device_id, inbox_seq, row_inbox, msg_id, payload, created_at)"
+                          f" VALUES (?, ?, ?, ?, ?, ?) USING TTL ?")
+    # SERIAL reads see the latest committed transaction (and finish one that is half done).
+    sel_state = session.prepare(f"SELECT last_seq, inbox_id FROM {TABLE} WHERE device_id = ? LIMIT 1")
+    sel_state.consistency_level = ConsistencyLevel.LOCAL_SERIAL
+    sel_row = session.prepare(f"SELECT row_inbox, msg_id FROM {TABLE} WHERE device_id = ? AND inbox_seq = ?")
+    sel_row.consistency_level = ConsistencyLevel.LOCAL_SERIAL
+    sel_after = session.prepare(f"SELECT inbox_seq, row_inbox, msg_id FROM {TABLE}"
+                                f" WHERE device_id = ? AND inbox_seq > ?")
+    sel_after.consistency_level = ConsistencyLevel.LOCAL_SERIAL
+    sel_all = session.prepare(f"SELECT inbox_seq, row_inbox, msg_id FROM {TABLE} WHERE device_id = ?")
+    sel_all.fetch_size = 5000
+    PAYLOAD = os.urandom(200)
+    lock = threading.Lock()
+
+    def serial(stmt, args, one=True):
+        while True:
+            try:
+                rs = session.execute(stmt, args)
+                return rs.one() if one else list(rs)
+            except (ReadTimeout, OperationTimedOut, NoHostAvailable):
+                time.sleep(0.2)
+
+    def state(dev):
+        """(last_seq, inbox_id) of the device's inbox, or (None, None) if there is none."""
+        row = serial(sel_state, [dev])
+        return (row.last_seq, row.inbox_id) if row and row.last_seq is not None else (None, None)
+
+    def write_message(dev, msg_id, ttl, stats):
+        """Writes one message. Returns (inbox_id, number, lost races, started a new inbox)."""
+        lost = 0
+        last, inbox = state(dev)
+        while True:
+            new = last is None
+            n = 1 if new else last + 1
+            if new:
+                inbox = uuid.uuid4()                    # our proposal; only the winner's id ever exists
+            batch = BatchStatement(serial_consistency_level=ConsistencyLevel.LOCAL_SERIAL)
+            if new:
+                batch.add(upd_new, [ttl, inbox, dev])
+            else:
+                batch.add(upd_next, [ttl, n, inbox, dev, last, inbox])
+            batch.add(ins, [dev, n, inbox, msg_id, PAYLOAD, datetime.now(timezone.utc), ttl])
+            try:
+                rs = session.execute(batch)
+                if rs.was_applied:
+                    return inbox, n, lost, new
+                # Lost the race: the reply carries the current values of the condition's columns.
+                row = rs.one()
+                if getattr(row, "last_seq", None) is not None and getattr(row, "inbox_id", None) is not None:
+                    last, inbox = row.last_seq, row.inbox_id
+                    with lock:
+                        stats["reply_used"] += 1
+                else:
+                    last, inbox = state(dev)            # e.g. the inbox expired meanwhile
+            except UNKNOWN:
+                with lock:
+                    stats["timeouts"] += 1
+                row = serial(sel_row, [dev, n])         # finishes a half-done transaction, then look
+                if row is not None and row.msg_id == msg_id:
+                    return row.row_inbox, n, lost, new
+                last, inbox = state(dev)
+            lost += 1
+
+    def new_stats():
+        return {"timeouts": 0, "reply_used": 0, "reader_checks": 0, "reader_expired_between": 0}
+
+    def check_told(told, checks):
+        """told: list of (inbox, n, msg_id) the writers were told. Per inbox: numbers exactly 1..N, once each."""
+        by_inbox = {}
+        for inbox, n, m in told:
+            by_inbox.setdefault(inbox, []).append(n)
+        twice = sum(len(v) - len(set(v)) for v in by_inbox.values())
+        holes = sum(max(v) - len(set(v)) for v in by_inbox.values())
+        msgs = [m for _, _, m in told]
+        checks.append(("no number given twice in an inbox", twice == 0, f"{twice}"))
+        checks.append(("numbers exactly 1..N in every inbox (no holes)", holes == 0, f"holes {holes}"))
+        checks.append(("every message in exactly one inbox, once", len(msgs) == len(set(msgs)),
+                       f"{len(msgs) - len(set(msgs))} duplicates"))
+        return by_inbox
+
+    def check_stored(dev, told, checks):
+        """Compares what is stored (not yet expired) with what the writers were told."""
+        got = {r.inbox_seq: (r.row_inbox, r.msg_id) for r in session.execute(sel_all, [dev])}
+        want = {n: (inbox, m) for inbox, n, m in told}
+        bad = [n for n in set(got) | set(want) if got.get(n) != want.get(n)]
+        reused = len(told) - len(want)                  # a number told twice in this partition: overwritten
+        checks.append(("stored rows = what the writers were told", not bad and reused == 0,
+                       f"{len(got)} stored, {len(told)} told, {len(bad)} differ, {reused} overwritten"))
+        last, inbox = state(dev)
+        top = max(want) if want else None
+        ok = last == top and (top is None or inbox == want[top][0])
+        checks.append(("last_seq / inbox_id = the newest message", ok, f"{last} / top {top}"))
+
+    def reader(devices, stop, stats, bad):
+        # Never a number (or inbox id) without its message.
+        while not stop.is_set():
+            dev = random.choice(devices)
+            last, inbox = state(dev)
+            if last is None:
+                continue
+            row = serial(sel_row, [dev, last])
+            with lock:
+                stats["reader_checks"] += 1
+            if row is None or row.row_inbox != inbox:
+                # Legitimate only if the inbox expired (or restarted) between the two reads.
+                if state(dev) == (last, inbox):
+                    bad.append((dev, last, inbox, row))
+                else:
+                    with lock:
+                        stats["reader_expired_between"] += 1
+
+    def summary(name, secs, lat, lost, stats, checks, extra=()):
+        lat = sorted(lat)
+        print(f"--- {name} summary")
+        if lat:
+            print(f"  messages: {len(lat)} in {secs:.0f} s -> {len(lat) / secs:.1f}/s;"
+                  f" latency ms median {statistics.median(lat):.0f},"
+                  f" p99 {lat[min(len(lat) - 1, int(len(lat) * 0.99))]:.0f}, max {lat[-1]:.0f}")
+            print(f"  lost races: {sum(lost)} ({statistics.mean(lost):.1f} per message, max {max(lost)});"
+                  f" taken from the reply: {stats['reply_used']}; timeouts: {stats['timeouts']}")
+        print(f"  reader checks: {stats['reader_checks']}"
+              f" (expired between its two reads: {stats['reader_expired_between']})")
+        for line in extra:
+            print(f"  {line}")
+        for label, ok, detail in checks:
+            print(f"  {'PASS' if ok else 'FAIL'}  {label}: {detail}")
+        return all(ok for _, ok, _ in checks)
+
+    # ---------------------------------------------------------------- 1 STRESS
+    def stress():
+        name, writers, dev = "1 STRESS: 50 writers, 1 device, no expiry", 50, uuid.uuid4()
+        print(f"\n=== {name}, {STRESS_SECONDS} s", flush=True)
+        told, lat, lost, stats, bad = [], [], [], new_stats(), []
+        stop, end = threading.Event(), time.monotonic() + STRESS_SECONDS
+
+        def writer():
+            while time.monotonic() < end:
+                m = uuid.uuid4()
+                t0 = time.perf_counter()
+                inbox, n, l, _ = write_message(dev, m, LONG_TTL, stats)
+                with lock:
+                    told.append((inbox, n, m))
+                    lat.append((time.perf_counter() - t0) * 1000)
+                    lost.append(l)
+
+        r = threading.Thread(target=reader, args=([dev], stop, stats, bad))
+        ws = [threading.Thread(target=writer) for _ in range(writers)]
+        started = time.perf_counter()
+        r.start()
+        for w in ws: w.start()
+        for w in ws: w.join()
+        stop.set(); r.join()
+        checks = []
+        by_inbox = check_told(told, checks)
+        checks.append(("one inbox only (nothing expired)", len(by_inbox) == 1, f"{len(by_inbox)} inbox ids"))
+        check_stored(dev, told, checks)
+        checks.append(("reader never saw a number without its message", not bad, f"{len(bad)}"))
+        return summary(name, time.perf_counter() - started, lat, lost, stats, checks)
+
+    # ---------------------------------------------------------------- 2 RESTART
+    def restart():
+        name, writers, dev, ttl = "2 RESTART: inbox expires, then 50 writers at the same instant", 50, uuid.uuid4(), 10
+        print(f"\n=== {name}", flush=True)
+        stats, checks = new_stats(), []
+        old = [write_message(dev, uuid.uuid4(), ttl, stats) for _ in range(5)]
+        old_inbox = old[0][0]
+        print(f"  old inbox {old_inbox}: 5 messages, TTL {ttl} s; waiting for it to expire...", flush=True)
+        time.sleep(ttl + 3)
+        gone = state(dev) == (None, None) and not list(session.execute(sel_all, [dev]))
+        checks.append(("old inbox fully expired (no last_seq, no rows)", gone, ""))
+
+        told, lat, lost, new_flags = [], [], [], []
+        barrier = threading.Barrier(writers)
+
+        def writer():
+            m = uuid.uuid4()
+            barrier.wait()                              # all 50 start at the same instant
+            t0 = time.perf_counter()
+            inbox, n, l, new = write_message(dev, m, LONG_TTL, stats)
+            with lock:
+                told.append((inbox, n, m))
+                lat.append((time.perf_counter() - t0) * 1000)
+                lost.append(l)
+                new_flags.append(new)
+
+        started = time.perf_counter()
+        ws = [threading.Thread(target=writer) for _ in range(writers)]
+        for w in ws: w.start()
+        for w in ws: w.join()
+        by_inbox = check_told(told, checks)
+        inboxes = set(by_inbox)
+        checks.append(("exactly one new inbox, all writers in it", len(inboxes) == 1, f"{len(inboxes)} inbox ids"))
+        checks.append(("the new inbox is not the old one", old_inbox not in inboxes, ""))
+        checks.append(("exactly one writer started it", sum(new_flags) == 1, f"{sum(new_flags)}"))
+        check_stored(dev, told, checks)
+        return summary(name, time.perf_counter() - started, lat, lost, stats, checks)
+
+    # ---------------------------------------------------------------- 3 CHURN
+    def churn():
+        name = f"3 CHURN: expiry and restart many times, TTL {CHURN_TTL} s, 20 writers, a device reading"
+        writers, dev, ttl = 20, uuid.uuid4(), CHURN_TTL
+        print(f"\n=== {name}, {CHURN_SECONDS} s", flush=True)
+        told_t, lat, lost, stats, bad = [], [], [], new_stats(), []
+        stop, end = threading.Event(), time.monotonic() + CHURN_SECONDS
+        starts = []                                    # (time, inbox) of each new inbox
+        # Bursts of writes separated by silences just around the TTL (TTL-1 .. TTL+1 s): about every other
+        # silence lets the inbox expire, and the next burst's first writes land right at the moment of expiry.
+        bursts, t = [], time.monotonic()
+        while t < end:
+            b = random.uniform(0.5, 2.0)
+            bursts.append((t, t + b))
+            t += b + random.uniform(ttl - 1, ttl + 1)
+
+        def writer():
+            while True:
+                now = time.monotonic()
+                nxt = [(s, e) for s, e in bursts if e > now]
+                if not nxt:
+                    return
+                s, e = nxt[0]
+                if now < s:
+                    time.sleep(s - now + random.uniform(0, 0.2))
+                    continue
+                time.sleep(random.uniform(0, 0.3))
+                m = uuid.uuid4()
+                t0 = time.perf_counter()
+                inbox, n, l, new = write_message(dev, m, ttl, stats)
+                with lock:
+                    told_t.append((inbox, n, m, time.monotonic()))
+                    lat.append((time.perf_counter() - t0) * 1000)
+                    lost.append(l)
+                    if new:
+                        starts.append((time.monotonic(), inbox))
+
+        received, device_bad = [], []
+
+        def device():
+            # The phone: keeps (inbox_id, cursor), fetches "after cursor", never skips a number,
+            # resets the cursor when the inbox id changes.
+            my_inbox, cursor = None, 0
+            while not stop.is_set():
+                time.sleep(0.2)
+                last, inbox = state(dev)
+                if inbox is None:
+                    continue                            # no inbox right now: keep waiting
+                if inbox != my_inbox:
+                    my_inbox, cursor = inbox, 0
+                for r in serial(sel_after, [dev, cursor], one=False):
+                    if r.row_inbox != my_inbox:
+                        break                           # belongs to another inbox: fetch again later
+                    if r.inbox_seq != cursor + 1:
+                        break                           # a number is missing: never skip, try again
+                    received.append((my_inbox, r.inbox_seq, r.msg_id))
+                    cursor = r.inbox_seq
+
+        threads = [threading.Thread(target=writer) for _ in range(writers)]
+        rd = threading.Thread(target=reader, args=([dev], stop, stats, bad))
+        dv = threading.Thread(target=device)
+        started = time.perf_counter()
+        rd.start(); dv.start()
+        for t in threads: t.start()
+        for t in threads: t.join()
+        time.sleep(1)                                   # let the device read the last messages
+        stop.set(); rd.join(); dv.join()
+
+        told = [(i, n, m) for i, n, m, _ in told_t]
+        checks = []
+        by_inbox = check_told(told, checks)
+        # A new inbox may only start after the previous one expired: TTL after its last message.
+        last_write = {}
+        for i, n, m, t in told_t:
+            last_write[i] = max(last_write.get(i, 0), t)
+        order = sorted(starts)
+        early = 0
+        for (t_prev, i_prev), (t_next, i_next) in zip(order, order[1:]):
+            if t_next < last_write[i_prev] + ttl - 1:   # 1 s tolerance: client clock vs server expiry
+                early += 1
+        checks.append(("a new inbox only after the previous one expired", early == 0, f"{early} too early"))
+        checks.append(("every inbox started by exactly one writer", len(starts) == len(by_inbox),
+                       f"{len(starts)} starts, {len(by_inbox)} inboxes"))
+        # The device must get every message, once, in order, in the right inbox.
+        want = {(i, n): m for i, n, m in told}
+        got = {}
+        dupes = 0
+        for i, n, m in received:
+            dupes += (i, n) in got
+            got[(i, n)] = m
+        missed = [k for k in want if k not in got]
+        wrong = [k for k in got if want.get(k) != got[k]]
+        in_order = all(received[k][0] != received[k + 1][0] or received[k + 1][1] == received[k][1] + 1
+                       for k in range(len(received) - 1))
+        checks.append(("device received every message", not missed, f"missed {len(missed)} of {len(want)}"))
+        checks.append(("device: no duplicates, nothing wrong", dupes == 0 and not wrong,
+                       f"duplicates {dupes}, wrong {len(wrong)}"))
+        checks.append(("device: in order within each inbox", in_order, ""))
+        checks.append(("reader never saw a number without its message", not bad, f"{len(bad)}"))
+        extra = [f"inboxes: {len(by_inbox)} (restarts {len(by_inbox) - 1}); messages per inbox: median "
+                 f"{statistics.median([len(v) for v in by_inbox.values()]) if by_inbox else 0:.0f}"]
+        return summary(name, time.perf_counter() - started, lat, lost, stats, checks, extra)
+
+    ok = stress()
+    ok &= restart()
+    ok &= churn()
+    session.execute(f"DROP TABLE {TABLE}")
+    cluster.shutdown()
+    print("\nRESTART OK" if ok else "\nRESTART FAILED (see FAIL lines above)")
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: cassandra-inbox-expiry-test
+  namespace: chat-db
+  labels:
+    app: cassandra-inbox-expiry-test
+spec:
+  restartPolicy: Never
+  nodeSelector:
+    role: worker # run the client on another VM, like chat-service will
+  volumes:
+    - name: test
+      configMap:
+        name: cassandra-inbox-expiry-test
+  containers:
+    - name: test
+      image: python:3.11-slim
+      command: ["bash", "-c"]
+      args:
+        - |
+          set -euo pipefail
+          echo "installing the Cassandra driver..."
+          CASS_DRIVER_NO_EXTENSIONS=1 pip install --quiet --no-cache-dir --disable-pip-version-check \
+            cassandra-driver==3.29.2 2>&1 | grep -v "Running pip as the 'root' user" || true
+          python -u /test/test.py
+      env:
+        - name: ADMIN_PASSWORD
+          valueFrom:
+            secretKeyRef:
+              name: cassandra-credentials
+              key: ADMIN_PASSWORD
+      volumeMounts:
+        - name: test
+          mountPath: /test
+      resources:
+        requests:
+          cpu: 100m
+          memory: 128Mi
+        limits:
+          memory: 512Mi
