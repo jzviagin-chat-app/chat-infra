@@ -193,7 +193,11 @@ Every **device** has an inbox: an append-only list of messages it hasn't confirm
 **gap-free `inbox_seq`**.
 - The client stores messages in local SQLite, keeps a **cursor** (last seq it persisted), then sends a
   **cumulative ack** ("I have everything up to N"). Persist first, ack second.
-- Dedup by `msg_id` (client-generated UUID), so retries are always safe (where the check lives: open, §7).
+- **Duplicates (decided 2026-12-10): no dedup on the server.** A resend (lost ✓, timeout) is stored again: history
+  and every inbox. Each app drops a `msg_id` (client-generated UUID) it already has **in that conversation**, live
+  and when reading history, and still advances its cursor over the dropped row. The app also stamps `created_at`
+  once at creation (sent with every resend; the server accepts it within ±24 h of its own time, else uses its
+  own); the display order is the server's `seq`.
 - Reconnect = "give me everything after my cursor".
 - **The cursor never skips a missing number.** Messages can reach a device out of order (several chat
   instances deliver to it); on a gap the device asks for "everything after my cursor". The display order
@@ -221,7 +225,10 @@ recipient device: persist → cumulative ack (✓✓: how it reaches the sender 
   carry a clear prefix, since Redis pub/sub ignores the db number.
 - **If Redis is lost**, nothing breaks permanently. Clients reconnect, the registry rebuilds itself, and inboxes are in the DB.
 - **Multi-device:** users → devices. A message fans out to every recipient device **and** the sender's
-  other devices.
+  other devices. The device list comes from auth-service's cache `devices:<user_id>` (`ARCHITECTURE.md` §5.4);
+  chat-service keeps no copy. ✓ is sent only after every inbox is written.
+- **No devices left:** nothing is lost: the history keeps the conversation, a new device syncs from it. No
+  inbox handover.
 
 ### 4.4 Later: commit log
 Redpanda (Kafka API) as a pipeline partitioned by `conv_id`, for fan-out workers and push-notification
@@ -250,8 +257,9 @@ Each service owns its own database. No service reads another service's DB.
 
 ### 5.1 Chat data model
 The final tables are in `manual/cassandra-schema.yaml` and described in `docs/CASSANDRA.md`. On top of the
-sketch below they add `device_inbox_seq` (unused since 2026-12-09, see below) and `conversation_seq` (number counters) and `devices_by_user`
-(chat-service's own list of each user's devices, so it never reads auth's database).
+sketch below they add `conversation_seq` (number counter) and the inbox's static `last_seq` + `inbox_id` (below).
+Device lists come from auth-service (`ARCHITECTURE.md` §5.4); `device_inbox_seq` and `devices_by_user` were
+dropped on 2026-12-10.
 ```sql
 -- Per-device inbox: append + cursor + bulk expiry
 CREATE TABLE inbox_by_device (
@@ -542,32 +550,37 @@ Build steps (each agreed with the owner and merged before the next; detail in `m
    production 2026-12-07). The app's own span: "Mobile app observability" (§8).
 
 ### Phase 9: Real chat-service
-- JWT validation through JWKS.
-- WebSocket session, the Redis registry and heartbeat, `inst:<POD_NAME>` subscription.
-- Inbox writes, acks, notify + pull with coalescing, typing/online events, history reads.
-- Message numbers via LWT; the device's cursor only advances over numbers with nothing missing below (section 5.1).
-- Fill `devices_by_user` when a device connects with a valid token. Retry the first Cassandra connection
-  (new pods are blocked for a few seconds).
-- Client side: SQLite store, cursor, cumulative acks.
+Design decided 2026-12-10 (§4, §5.1, `ARCHITECTURE.md` §5). Build steps, each handed off to the repo's
+session and merged before the next:
+1. **auth-service:** the device-list cache (`devices:<user_id>`, per-user lock, `device_cache_dirty`, loop
+   step, guarded internal endpoint) and the sign-out push to the device's gateway channel.
+2. **chat-service, gateway:** `/ws`, the `auth` frame (JWKS, protocol version), registry `conn:`, holder
+   channel, revoked checks, token renewal and expiry, keepalive, `signed_out`.
+3. **chat-service, conversations:** create 1:1 / group, members, the user's chat list.
+4. **chat-service, send:** membership check, history write, fan-out to every device's inbox (one conditional
+   batch each, §5.1), ✓ after all inboxes.
+5. **chat-service, deliver + sync:** publish to the holders, `deliver` frames, "everything after my cursor",
+   cumulative acks.
+6. **mobile-app:** the chat screens on top (SQLite store, cursor, acks, duplicate rule).
+Retry the first Cassandra connection (new pods are blocked for a few seconds).
 
 ### Open issues
-- **Token refresh during active chats (to discuss before phase 9):** what chat-service does when the access
-  token of an open WebSocket expires. Ideas only, not decided: check expiry on send, on delivery and on
-  heartbeat; ask for a new token on the same socket (`auth_required`) and pause delivery (messages wait in the
-  inbox) instead of closing; close only after a grace period (~30 s) without a valid token. References: Apache
-  Pulsar PIP-292 (auth challenge on the open connection), Ably (renewal without disconnect, 30 s margin).
-  The owner prefers checking the revoked key on every message (not only when a token arrives); decide with the
-  rest in phase 9.
-- **Dedup by `msg_id` per inbox (phase 9):** checked before a number is taken, so a retry (lost ✓, or a
-  timeout with an unknown result) never gets a second number. Where the `msg_id` → number record lives: open.
-- **✓✓ delivery (phase 9):** how the recipient device's cumulative ack becomes "message M delivered" for the
-  sender, where it is stored for a sender who was offline, and what it means with several devices / groups.
-- **Gateway details (phase 9):** the close code for `signed_out`, the channel names, the schema format for
-  the gateway ↔ chat messages.
+- **Protocol details (decide while building steps 2–5):** the full frame list (so far `auth`, `ping` / `pong`,
+  `send`, `ack`, `deliver`, `auth_required`, `signed_out`, `upgrade_required`), close codes, Redis channel names.
 
 ---
 
 ## 8. Later (not scheduled yet)
+- **Left out of phase 9 on purpose (2026-12-10), none needs a redesign:**
+  - ✓✓ delivery (from the devices' cumulative acks; the inbox rows already hold `msg_id` and
+    `sender_device_id`) and read receipts; typing / online.
+  - How far back a new device syncs from history; a maximum socket lifetime (e.g. 24 h).
+  - A `msg_id` index on the history (Cassandra SAI) when replies / edits need "find message X".
+  - Fan-out cost: one conditional write per recipient device (slow ✓ in big groups); commit log later.
+  - The gateway becomes its own service and repo.
+  - The numbering tests ran on one Cassandra node (replication 1): multi-node Paxos untested.
+  - With E2E: senders re-send undelivered messages to a new device key (the server can't), a user-held key
+    backup for history, protection against recycled phone numbers.
 - **Before any public launch:** a real domain behind Cloudflare (free plan) for DDoS protection, HAProxy rate
   limits, and connection caps.
 - Push notifications (FCM / APNs) as the doorbell.
@@ -644,3 +657,4 @@ Build steps (each agreed with the owner and merged before the next; detail in `m
 | 2026-12-08 | Stress test of the phase 9 inbox write (`last_seq` N→N+1 + the message in one conditional batch): `manual/cassandra-inbox-atomic-test.yaml`, a manual job like the phase 6 benchmark (scratch table, dropped at the end). Dry run on a local Cassandra 5.0.9: atomic, and it catches two deliberately broken versions. The run on our cluster follows. (chat-infra) |
 | 2026-12-09 | Inbox restart design: `device_inbox_seq` (a backup counter written separately, which could be ahead → a permanent hole, or behind → a reused number and a lost message) replaced by a second static column `inbox_id`; both expire with the messages, and after expiry the next writer starts a new inbox (new id, number 1); devices send their inbox id and reset their cursor on a mismatch. New test `manual/cassandra-inbox-expiry-test.yaml` (local dry run: RESTART OK, 2 broken versions caught; TWCS deletes expired files). Atomic test on our cluster: ATOMIC OK (HOT 85 msg/s, MANY 705 msg/s). `device_inbox_seq` unused (drop it in phase 9's schema change). (chat-infra) |
 | 2026-12-09 | Inbox expiry test on our cluster: RESTART OK (22 inboxes with 21 restarts, 4,940 messages, the simulated device received every one once and in order). The phase 9 numbering design (number + message in one conditional batch, new inbox after expiry) is proven on the cluster. Next: the open phase 9 questions. (chat-infra) |
+| 2026-12-10 | Phase 9 design finished. Device list for fan-out owned by auth-service (`devices:<user_id>` in Redis db 2, per-user lock, dirty table + per-minute retry, guarded fallback endpoint); chat-service's `devices_by_user` and `device_inbox_seq` dropped. Tokens renewed on the socket, expiry checked on every frame and delivery; revoked checks on every message and every minute; keepalive; protocol version; no server-side dedup (apps drop known `msg_id`s per conversation). Build steps listed in §7 phase 9. (chat-infra) |

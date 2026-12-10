@@ -54,23 +54,23 @@ Useful: `DESCRIBE KEYSPACE chat;`, `SELECT * FROM chat.<table> LIMIT 10;`, `exit
 ## Tables (keyspace `chat`)
 | Table | Key | Notes |
 |---|---|---|
-| `inbox_by_device` | device → inbox_seq | 30-day TTL + TimeWindowCompaction: rows expire, nothing deletes them one by one |
-| `device_inbox_seq` | device | unused since 2026-12-09 (the inbox's static `last_seq` + `inbox_id` replace it; drop in phase 9) |
+| `inbox_by_device` | device → inbox_seq | 30-day TTL + TimeWindowCompaction: rows expire, nothing deletes them one by one; static `last_seq` + `inbox_id` (numbering, `PLAN.md` §5.1) |
 | `messages_by_conversation` | (conversation, month) → seq desc | full history |
 | `conversation_seq` | conversation | last history number handed out |
 | `user_conversations` | user → conversation | chat list |
 | `conversation_members` | conversation → user | fan-out |
-| `devices_by_user` | user → device | which devices to deliver to (filled by chat-service) |
 
 **Change the schema:** add new statements at the END of `schema.cql` in `manual/cassandra-schema.yaml`
 (`ALTER TABLE …`, `CREATE TABLE IF NOT EXISTS …`). Never edit or remove old ones. Push, then run the schema pod.
+`device_inbox_seq` and `devices_by_user` were dropped on 2026-12-10 (never used; device lists come from
+auth-service, `ARCHITECTURE.md` §5.4).
 
 ## Message numbers (decided in phase 6)
 Numbers come from lightweight transactions: "set the counter from N to N+1 only if it is still N, else retry".
 Benchmark on this cluster: 287 numbers/s with 20 writers on 20 devices (median 66 ms), 43/s with 20 writers
 fighting over one device, 0 duplicates.
 
-**Revised (2026-11-20, not built yet):** inbox numbers are taken in the same atomic write as the inbox row, so a
+**Revised (2026-11-20; schema since 2026-12-10, code in phase 9):** inbox numbers are taken in the same atomic write as the inbox row, so a
 number never exists without its message (the old counter-first order could lose messages; `PLAN.md` §5.1):
 ```sql
 -- inbox_by_device gets:  last_seq bigint STATIC, inbox_id uuid STATIC   (one value each per device partition)

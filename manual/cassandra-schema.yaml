@@ -4,7 +4,7 @@
 #
 # NOT in k8s/, so Argo CD does not run it. Start it by hand (lb VM):
 #   kubectl -n chat-db delete pod cassandra-schema --ignore-not-found
-#   kubectl create -f https://raw.githubusercontent.com/jzviagin-chat-app/chat-infra/main/manual/cassandra-schema.yaml
+#   kubectl apply -f https://raw.githubusercontent.com/jzviagin-chat-app/chat-infra/main/manual/cassandra-schema.yaml   (apply: updates the ConfigMap)
 #   kubectl -n chat-db logs -f cassandra-schema
 apiVersion: v1
 kind: ConfigMap
@@ -83,6 +83,14 @@ data:
       last_seen_at  timestamp,
       PRIMARY KEY ((user_id), device_id)
     );
+
+    -- 2026-12-10 (phase 9 design, docs/PLAN.md 5.1): the inbox number and the inbox id live in the inbox
+    -- partition (one conditional batch writes them together with the message). The separate counter and
+    -- chat's own device list are not used (device lists come from auth-service: ARCHITECTURE.md 5.4).
+    ALTER TABLE chat.inbox_by_device ADD IF NOT EXISTS last_seq bigint STATIC;
+    ALTER TABLE chat.inbox_by_device ADD IF NOT EXISTS inbox_id uuid STATIC;
+    DROP TABLE IF EXISTS chat.device_inbox_seq;
+    DROP TABLE IF EXISTS chat.devices_by_user;
 ---
 apiVersion: v1
 kind: Pod
