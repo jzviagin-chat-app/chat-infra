@@ -4,7 +4,7 @@
 #
 # NOT in k8s/, so Argo CD does not run it. Start it by hand (lb VM):
 #   kubectl -n chat-db delete pod cassandra-schema --ignore-not-found
-#   kubectl create -f https://raw.githubusercontent.com/jzviagin-chat-app/chat-infra/main/manual/cassandra-schema.yaml
+#   kubectl apply -f https://raw.githubusercontent.com/jzviagin-chat-app/chat-infra/main/manual/cassandra-schema.yaml   (apply: updates the ConfigMap)
 #   kubectl -n chat-db logs -f cassandra-schema
 apiVersion: v1
 kind: ConfigMap
