@@ -90,8 +90,8 @@ stateful things on `ops` (databases) or `lb` (Redis)**. A free (unpaid) tenancy 
 | Store | Address in the cluster | Owner | Contents |
 |---|---|---|---|
 | Postgres 17 | `postgres.database.svc.cluster.local:5432`, db `auth` | auth-service | live: `users`, `devices` (+ `role` `primary`/`linked`, one active primary per user by a partial unique index: migration 0004), `otp_challenges` (+ registration-token columns: 0003), `sms_daily_usage` (0002), `refresh_tokens` (migration 0005); later `device_links` |
-| Cassandra 5.0.9 | `cassandra.chat-db.svc.cluster.local:9042`, keyspace `chat` | chat-service | `inbox_by_device`, `device_inbox_seq`, `messages_by_conversation`, `conversation_seq`, `user_conversations`, `conversation_members`, `devices_by_user` |
-| Redis 7.4 | `redis://redis:6379` (namespace default): db `0` chat, `1` auth, `2` shared between services | chat-service (db 0), auth-service (db 1), shared (db 2: written by auth-service, read by chat-service) | only rebuildable state: chat's connection registry and pub/sub; auth's per-phone / per-IP rate-limit counters (keys `auth:rl:…`); db 2: revoked devices (`revoked:device:<id>`, `revoked:synced`) |
+| Cassandra 5.0.9 | `cassandra.chat-db.svc.cluster.local:9042`, keyspace `chat` | chat-service | `inbox_by_device`, `messages_by_conversation`, `conversation_seq`, `user_conversations`, `conversation_members` |
+| Redis 7.4 | `redis://redis:6379` (namespace default): db `0` chat, `1` auth, `2` shared between services | chat-service (db 0), auth-service (db 1), shared (db 2: written by auth-service, read by chat-service) | only rebuildable state: chat's connection registry and pub/sub; auth's per-phone / per-IP rate-limit counters (keys `auth:rl:…`); db 2: revoked devices (`revoked:device:<id>`, `revoked:synced`), device lists (`devices:<user_id>`, §5.4), registry and holder channels (§5.3) |
 | Object storage | `https://axmmbljjebqv.compat.objectstorage.il-jerusalem-1.oraclecloud.com` | infra | `chat-logs` (Loki), `chat-traces` (Tempo), `chat-backups` (`postgres/`, `cassandra/`); later media |
 
 Network rules: Redis accepts only pods `app=chat` and `app=auth`. Postgres accepts only pods `app=auth`
@@ -146,10 +146,20 @@ The socket is held by the **gateway**, a separate module of chat-service for now
   server closes the socket. Tokens never go in the URL (URLs end up in logs).
 - A signed-out device gets `{"type":"signed_out"}` and the socket is closed (live, or when it reconnects).
 - The device's messages are handled one at a time: the next one is forwarded after the previous one's ✓.
-- Before the token expires, the app sends a fresh `auth` message on the same socket.
-- chat-service checks `revoked:device:<did>` at least whenever it receives a token (socket connect, each fresh
-  `auth` message). **Open (decide in phase 9):** the owner prefers checking on every message; how expiry is
-  enforced on an open socket. See `PLAN.md` section 7, "Open issues".
+- **Protocol version:** the `auth` frame carries `"protocol": <n>`. Both sides ignore unknown fields and frame
+  types (adding is never breaking). A breaking change gets a new number; the gateway serves old and new for a
+  while, then answers old apps `{"type":"upgrade_required"}` and closes.
+- **Token renewal (decided 2026-12-10):** before the access token expires, the app sends a fresh `auth` frame on
+  the same socket; the gateway verifies it (same device, not revoked) and keeps its `exp`. Every frame from the
+  app and every delivery to it first checks `now < exp`: if expired, nothing is forwarded or pushed (messages
+  wait in the inbox), the gateway sends `{"type":"auth_required"}` and closes the socket after ~30 s without a
+  valid token. The app keeps unsent messages in its outbox and resends after the new token.
+- **Revoked checks:** `revoked:device:<did>` on connect, on every new token, on every message from the device,
+  and every minute for all connected devices (the keys live 17 min, so a lost "close" push is caught within
+  ~1 min). Redis down: accepted (§5.1).
+- **Keepalive:** the gateway tracks the last frame from each socket; after ~30 s of silence it sends a WebSocket
+  ping, after ~60–75 s with nothing it closes the socket and removes `conn:`. The app sends `{"type":"ping"}`
+  every ~30 s (React Native can't send ping frames) and reconnects when no `{"type":"pong"}` comes back.
 
 ### 5.3 Reaching a device: registry and holder channels (Redis db 2; planned, phase 9)
 - `conn:<device_id>` → id of the gateway (holder) with that device's socket; written by the gateway after the
@@ -159,9 +169,22 @@ The socket is held by the **gateway**, a separate module of chat-service for now
   the frame to the socket as is; ordering and gaps are handled by the device (`PLAN.md` §4.2).
 - In db 2 because two services use them. Channel names carry a prefix (pub/sub ignores the db number).
 
-### 5.4 chat-service's view of devices
-- `devices_by_user` (Cassandra) is filled by chat-service when a device connects with a valid token.
-  chat-service never reads auth's database.
+### 5.4 Device lists for fan-out (Redis db 2; planned, phase 9; decided 2026-12-10)
+auth-service owns "which devices does user U have" and publishes it; chat-service only reads it and keeps no
+copy (it never reads auth's database).
+- `devices:<user_id>` = the user's active device ids (an explicit empty list if none). chat reads it with
+  `GETEX … EX 86400` (the TTL is renewed on every read). Redis runs with `maxmemory` + `allkeys-lru`.
+- **Miss:** chat calls auth's internal endpoint for that user; auth reads the one user from Postgres, writes the
+  key and returns the list.
+- **Every device change** (login, linked device, logout, primary removes a device, new primary, refresh-token
+  reuse): auth rewrites the user's key after the Postgres commit.
+- The fill after a miss and every change run under a per-user Postgres advisory lock, so an old list never
+  overwrites a newer one.
+- A failed or timed-out Redis write is never reverted: the change's transaction also inserts
+  `device_cache_dirty(user_id)`, deleted after a successful write; auth's per-minute loop rewrites the keys of
+  the users left there.
+- **Redis unreachable:** chat asks auth's endpoint directly; auth guards it with a limit (`429` beyond it). Any
+  failure → the send fails and the app retries from its outbox.
 
 ### 5.5 HTTP API conventions (all services)
 - JSON in and out. Errors: `{"error": "<machine_code>", "message": "<human text>"}`; clients branch on `error`,
