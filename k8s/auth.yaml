@@ -63,7 +63,7 @@ spec:
                   key: DATABASE_URL
             - name: REDIS_URL # rate-limit counters; db 1 keeps them apart from chat's db 0
               value: redis://redis:6379/1
-            - name: SHARED_REDIS_URL # db 2, shared between services: revoked devices for chat-service
+            - name: SHARED_REDIS_URL # db 2, shared between services: revoked devices, device lists, sign-out push
               value: redis://redis:6379/2
             - name: OTEL_EXPORTER_OTLP_ENDPOINT # traces, OTLP over gRPC (plain, inside the cluster)
               value: http://alloy.observability.svc:4317
@@ -90,6 +90,11 @@ spec:
                   name: auth-jwt
                   key: JWT_PREVIOUS_PUBLIC_KEY
                   optional: true # absent outside a rotation
+            - name: INTERNAL_API_TOKENS # passwords accepted on /internal/* (ARCHITECTURE.md 5.4), JSON list
+              valueFrom:
+                secretKeyRef:
+                  name: internal-api # sealed in internal-api-sealed.yaml
+                  key: AUTH_ACCEPTS
           resources:
             requests:
               cpu: 100m

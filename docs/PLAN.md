@@ -552,7 +552,7 @@ Build steps (each agreed with the owner and merged before the next; detail in `m
 ### Phase 9: Real chat-service
 Design decided 2026-12-10 (§4, §5.1, `ARCHITECTURE.md` §5). Build steps, each handed off to the repo's
 session and merged before the next:
-1. **auth-service:** the device-list cache (`devices:<user_id>`, per-user lock, `device_cache_dirty`, loop
+1. **auth-service** (🔨 built on branch `phase9/device-lists`, deploy pending): the device-list cache (`devices:<user_id>`, per-user lock, `device_cache_dirty`, loop
    step, guarded internal endpoint) and the sign-out push to the device's gateway channel.
 2. **chat-service, gateway:** `/ws`, the `auth` frame (JWKS, protocol version), registry `conn:`, holder
    channel, revoked checks, token renewal and expiry, keepalive, `signed_out`.
@@ -565,7 +565,8 @@ session and merged before the next:
 Retry the first Cassandra connection (new pods are blocked for a few seconds).
 
 ### Open issues
-- **Protocol details (decide while building steps 2–5):** the full frame list (so far `auth`, `ping` / `pong`,
+- **Protocol details (decide while building steps 2–5):** auth's part of the channels is decided
+  (`gateway:<gateway_id>`, `close_device`, `ARCHITECTURE.md` §5.3). Still open: the full frame list (so far `auth`, `ping` / `pong`,
   `send`, `ack`, `deliver`, `auth_required`, `signed_out`, `upgrade_required`), close codes, Redis channel names.
 
 ---
@@ -581,6 +582,10 @@ Retry the first Cassandra connection (new pods are blocked for a few seconds).
   - The numbering tests ran on one Cassandra node (replication 1): multi-node Paxos untested.
   - With E2E: senders re-send undelivered messages to a new device key (the server can't), a user-held key
     backup for history, protection against recycled phone numbers.
+- **Suggested by the auth-service session (2026-12-14, owner to decide):** Postgres
+  `idle_in_transaction_session_timeout` (e.g. 60 s), so a connection abandoned inside a transaction never holds
+  locks forever; a NetworkPolicy so only the ingress, chat pods and Prometheus can reach auth pods (a leaked
+  internal password is then useless from any other pod).
 - **Before any public launch:** a real domain behind Cloudflare (free plan) for DDoS protection, HAProxy rate
   limits, and connection caps.
 - Push notifications (FCM / APNs) as the doorbell.
@@ -658,3 +663,4 @@ Retry the first Cassandra connection (new pods are blocked for a few seconds).
 | 2026-12-09 | Inbox restart design: `device_inbox_seq` (a backup counter written separately, which could be ahead → a permanent hole, or behind → a reused number and a lost message) replaced by a second static column `inbox_id`; both expire with the messages, and after expiry the next writer starts a new inbox (new id, number 1); devices send their inbox id and reset their cursor on a mismatch. New test `manual/cassandra-inbox-expiry-test.yaml` (local dry run: RESTART OK, 2 broken versions caught; TWCS deletes expired files). Atomic test on our cluster: ATOMIC OK (HOT 85 msg/s, MANY 705 msg/s). `device_inbox_seq` unused (drop it in phase 9's schema change). (chat-infra) |
 | 2026-12-09 | Inbox expiry test on our cluster: RESTART OK (22 inboxes with 21 restarts, 4,940 messages, the simulated device received every one once and in order). The phase 9 numbering design (number + message in one conditional batch, new inbox after expiry) is proven on the cluster. Next: the open phase 9 questions. (chat-infra) |
 | 2026-12-10 | Phase 9 design finished. Device list for fan-out owned by auth-service (`devices:<user_id>` in Redis db 2, per-user lock, dirty table + per-minute retry, guarded fallback endpoint); chat-service's `devices_by_user` and `device_inbox_seq` dropped. Tokens renewed on the socket, expiry checked on every frame and delivery; revoked checks on every message and every minute; keepalive; protocol version; no server-side dedup (apps drop known `msg_id`s per conversation). Build steps listed in §7 phase 9. (chat-infra) |
+| 2026-12-14 | Phase 9 step 1 (auth-service): `devices:<user_id>` written after every device change (per-user advisory lock, `device_cache_dirty` + per-minute retry, circuit breaker), internal endpoint `GET /internal/users/{id}/devices` (`X-Internal-Token`, a list of accepted passwords for rotation, 50/s per pod), sign-out push on `gateway:<gateway_id>` (`{"type":"close_device"}`). New SealedSecret `internal-api`; `REDIS_URL`, `SHARED_REDIS_URL`, `INTERNAL_API_TOKENS` now required by auth. New workflow rule: one entry point per kind of change. (auth-service, chat-infra) |

@@ -7,6 +7,11 @@ language plugins) add to them; where they are more specific, they win.
 - **Human readable and easy to understand.** A reader understands what the code does, and why, from reading
   it, without running it or guessing. No hacky or "clever" code that works for reasons nobody can see.
   Prefer the plain, obvious way, even when it is a few lines longer.
+- **One entry point per kind of change.** Whatever must always go with a change (taking a lock, marking a
+  cache dirty, writing a cache, publishing an event) is done by the one function that makes the change,
+  never repeated at each call site, where future code could forget it. If a step can still be skipped,
+  have a safety net (e.g. a retry loop over dirty rows) and a test that proves the side effects happen.
+  Reviewers: a new call site that repeats such steps by hand is a blocker.
 
 ## Findings (review and e2e)
 Only realistic problems count. Severity:

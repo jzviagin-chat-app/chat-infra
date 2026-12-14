@@ -4,7 +4,7 @@ The current shape of the whole system: which services exist, what each owns, how
 and the conventions every repo follows. **Keep it true:** when a change alters anything here, update this file
 in the same task (and add a row to the change log in `PLAN.md`). Plans and phases live in `PLAN.md`.
 
-Last updated: 2026-12-08 (the mobile app sends traceparent).
+Last updated: 2026-12-14 (auth-service: device lists, internal endpoint, sign-out push).
 
 ---
 
@@ -13,7 +13,7 @@ Last updated: 2026-12-08 (the mobile app sends traceparent).
 | Repo | What | Status |
 |---|---|---|
 | `chat-infra` | Terraform (Oracle Cloud), Kubernetes manifests (`k8s/`, deployed by Argo CD), hand-run jobs (`manual/`), **all system docs (`docs/`)**, the shared Claude Code workflow plugin (`plugins/chat-workflow/`) | live |
-| `auth-service` | Phone + SMS-code signup/login, devices, tokens. Python 3.14 / async FastAPI / Postgres | live: sign-up/login (`otp/request`, `otp/verify`, `register`), sessions (`token/refresh`, `logout`, `devices`), `jwks.json`; traces and metrics |
+| `auth-service` | Phone + SMS-code signup/login, devices, tokens. Python 3.14 / async FastAPI / Postgres | live: sign-up/login (`otp/request`, `otp/verify`, `register`), sessions (`token/refresh`, `logout`, `devices`), `jwks.json`; device lists for chat-service (`devices:<user_id>`, internal endpoint) and the sign-out push (phase 9 step 1); traces and metrics |
 | `chat-service` | WebSocket messaging. Will use the same stack as auth-service | placeholder (echo server) |
 | `mobile-app` | The phone app (Expo / React Native + TypeScript). The real app's foundation; first feature: login | login and session (phase 8 steps 2–3): SMS code sign-in and registration against auth-service, signed in across restarts with token refresh, the devices list (remove other devices), sign-out; a W3C traceparent on every auth-service call (phase 8 step 4); CI. Expo SDK 58, Expo Router, MobX + TanStack Query |
 
@@ -69,11 +69,14 @@ stateful things on `ops` (databases) or `lb` (Redis)**. A free (unpaid) tenancy 
   `POST /auth/logout`, `GET/DELETE /auth/devices`, `GET /auth/.well-known/jwks.json`.
   Live today: `GET /healthz`, `GET /auth/healthz`, `POST /auth/otp/request`,
   `POST /auth/otp/verify` (platform `ios`/`android` only), `POST /auth/register`, `POST /auth/token/refresh`,
-  `POST /auth/logout`, `GET /auth/devices`, `DELETE /auth/devices/{id}`, `GET /auth/.well-known/jwks.json`.
+  `POST /auth/logout`, `GET /auth/devices`, `DELETE /auth/devices/{id}`, `GET /auth/.well-known/jwks.json`,
+  and, cluster-internal only (not routed by the ingress), `GET /internal/users/{user_id}/devices` (§5.4).
 - Gets `DATABASE_URL` from Secret `auth-db`, `OTP_PEPPER` from Secret `auth-otp` (HMAC key for SMS codes),
   `GLOBALSMS_API_KEY` from Secret `auth-sms`, `JWT_PRIVATE_KEY` from Secret `auth-jwt`, `SMS_PROVIDER=globalsms` and
   `REDIS_URL=redis://redis:6379/1` (rate limits),
-  `SHARED_REDIS_URL=redis://redis:6379/2` (revoked devices for chat-service),
+  `SHARED_REDIS_URL=redis://redis:6379/2` (revoked devices, device lists, sign-out push),
+  `INTERNAL_API_TOKENS` from Secret `internal-api` (passwords accepted on `/internal/*`). `REDIS_URL`,
+  `SHARED_REDIS_URL` and `INTERNAL_API_TOKENS` are required: auth-service refuses to start without them.
   `OTEL_EXPORTER_OTLP_ENDPOINT=http://alloy.observability.svc:4317` (traces). Migrations: Alembic, run by the `migrate` init container in
   `k8s/auth.yaml` (same image as the app) before the app starts, on every pod start (`DATABASE.md`).
 - External dependency: **Global SMS** (Israeli SMS provider, prepaid) sends the login codes, via
@@ -89,7 +92,7 @@ stateful things on `ops` (databases) or `lb` (Redis)**. A free (unpaid) tenancy 
 
 | Store | Address in the cluster | Owner | Contents |
 |---|---|---|---|
-| Postgres 17 | `postgres.database.svc.cluster.local:5432`, db `auth` | auth-service | live: `users`, `devices` (+ `role` `primary`/`linked`, one active primary per user by a partial unique index: migration 0004), `otp_challenges` (+ registration-token columns: 0003), `sms_daily_usage` (0002), `refresh_tokens` (migration 0005); later `device_links` |
+| Postgres 17 | `postgres.database.svc.cluster.local:5432`, db `auth` | auth-service | live: `users`, `devices` (+ `role` `primary`/`linked`, one active primary per user by a partial unique index: migration 0004), `otp_challenges` (+ registration-token columns: 0003), `sms_daily_usage` (0002), `refresh_tokens` (migration 0005), `device_cache_dirty` (users whose device-list cache must be rewritten, §5.4; migration 0006); later `device_links` |
 | Cassandra 5.0.9 | `cassandra.chat-db.svc.cluster.local:9042`, keyspace `chat` | chat-service | `inbox_by_device`, `messages_by_conversation`, `conversation_seq`, `user_conversations`, `conversation_members` |
 | Redis 7.4 | `redis://redis:6379` (namespace default): db `0` chat, `1` auth, `2` shared between services | chat-service (db 0), auth-service (db 1), shared (db 2: written by auth-service, read by chat-service) | only rebuildable state: chat's connection registry and pub/sub; auth's per-phone / per-IP rate-limit counters (keys `auth:rl:…`); db 2: revoked devices (`revoked:device:<id>`, `revoked:synced`), device lists (`devices:<user_id>`, §5.4), registry and holder channels (§5.3) |
 | Object storage | `https://axmmbljjebqv.compat.objectstorage.il-jerusalem-1.oraclecloud.com` | infra | `chat-logs` (Loki), `chat-traces` (Tempo), `chat-backups` (`postgres/`, `cassandra/`); later media |
@@ -131,9 +134,12 @@ keep the old behaviour working until every consumer is updated.
 
   auth-service only writes these keys; chat-service only reads them. Redis down or marker missing: chat-service
   accepts the token (risk accepted by the owner, 2026-11-02).
-- **Sign-out of a connected device (planned, phase 9; decided 2026-11-20):** after writing
-  `revoked:device:<id>`, auth-service looks up `conn:<device_id>` (§5.3) and publishes "close device X" on that
-  holder's channel; the gateway sends `{"type":"signed_out"}` and closes the socket. No broadcast. The gateway,
+- **Sign-out of a connected device (decided 2026-11-20; auth side live since phase 9 step 1, gateway side
+  phase 9 step 2):** after writing `revoked:device:<id>` (also when that write failed), auth-service GETs
+  `conn:<device_id>` (§5.3) and, if present, PUBLISHes `{"type":"close_device","device_id":"<uuid>"}` on
+  `gateway:<gateway_id>`; no `conn:` key → nothing is published. The resync loop never re-pushes (the gateway's
+  per-minute revoked check covers a lost push). The gateway sends `{"type":"signed_out"}` and closes the socket.
+  No broadcast. The gateway,
   on connect: verify the token's signature → write `conn:<device_id>` → check `revoked:device:<id>` (if revoked:
   `signed_out`, close, remove the entry). Both sides write first and read the other's second, so a device
   reconnecting at the moment of revocation is caught by one of them. Known window: from the Postgres commit to
@@ -162,29 +168,48 @@ The socket is held by the **gateway**, a separate module of chat-service for now
   every ~30 s (React Native can't send ping frames) and reconnects when no `{"type":"pong"}` comes back.
 
 ### 5.3 Reaching a device: registry and holder channels (Redis db 2; planned, phase 9)
-- `conn:<device_id>` → id of the gateway (holder) with that device's socket; written by the gateway after the
-  token's signature is verified, TTL refreshed by heartbeat, removed when the socket closes.
-- Each holder subscribes to its own channel. Messages there: "deliver this frame to device X" (from
-  chat-service, after storing a message) and "close device X" (from auth-service, §5.1). The gateway writes
-  the frame to the socket as is; ordering and gaps are handled by the device (`PLAN.md` §4.2).
+The names below are a contract: auth-service (live) and chat-service must match them exactly.
+- `conn:<device_id>` → the id of the gateway (holder) with that device's socket: an opaque string chosen by
+  chat-service (e.g. its pod name). Written by the gateway after the token's signature is verified, TTL refreshed
+  by heartbeat, removed when the socket closes.
+- Each gateway instance subscribes to channel `gateway:<gateway_id>`. Messages there are compact JSON with a
+  `type`:
+  - from auth-service (§5.1): `{"type":"close_device","device_id":"<uuid>"}`;
+  - from chat-service: other `type`s (e.g. `deliver`, "deliver this frame to device X" after storing a message).
+  The gateway writes a delivered frame to the socket as is; ordering and gaps are handled by the device
+  (`PLAN.md` §4.2).
+- Pub/sub keeps nothing: a message with no subscriber is dropped (the inbox and the revoked checks cover it).
 - In db 2 because two services use them. Channel names carry a prefix (pub/sub ignores the db number).
 
-### 5.4 Device lists for fan-out (Redis db 2; planned, phase 9; decided 2026-12-10)
+### 5.4 Device lists for fan-out (Redis db 2; decided 2026-12-10; auth side live since phase 9 step 1)
 auth-service owns "which devices does user U have" and publishes it; chat-service only reads it and keeps no
 copy (it never reads auth's database).
-- `devices:<user_id>` = the user's active device ids (an explicit empty list if none). chat reads it with
-  `GETEX … EX 86400` (the TTL is renewed on every read). Redis runs with `maxmemory` + `allkeys-lru`.
+- `devices:<user_id>` = a JSON array string of the user's active device ids, e.g. `["0193…","0193…"]` (`[]` when
+  none), written by auth with `EX 86400`. chat reads it with `GETEX … EX 86400` (the TTL is renewed on every
+  read). Redis runs with `maxmemory` + `allkeys-lru`.
 - **Miss:** chat calls auth's internal endpoint for that user; auth reads the one user from Postgres, writes the
   key and returns the list.
 - **Every device change** (login, linked device, logout, primary removes a device, new primary, refresh-token
-  reuse): auth rewrites the user's key after the Postgres commit.
-- The fill after a miss and every change run under a per-user Postgres advisory lock, so an old list never
-  overwrites a newer one.
+  reuse): auth rewrites the user's key after the Postgres commit, before the reply (200 ms timeout).
+- One per-user Postgres advisory lock is taken first by every transaction touching a user's devices or refresh
+  tokens, and by every cache write (which reads the list fresh under the lock), so an old list never overwrites a
+  newer one.
 - A failed or timed-out Redis write is never reverted: the change's transaction also inserts
   `device_cache_dirty(user_id)`, deleted after a successful write; auth's per-minute loop rewrites the keys of
-  the users left there.
-- **Redis unreachable:** chat asks auth's endpoint directly; auth guards it with a limit (`429` beyond it). Any
-  failure → the send fails and the app retries from its outbox.
+  the users left there. A circuit breaker (3 failures in a row → skip Redis for 5 s) keeps a hung Redis from
+  tying up auth's database connections.
+- **Internal endpoint** (cluster-internal, not routed by the ingress):
+  `GET http://auth:8000/internal/users/{user_id}/devices`, header `X-Internal-Token: <password>`:
+  - `200 {"device_ids":[...]}`: also writes the key; an unknown user → `[]`; still `200` from Postgres when Redis
+    is down;
+  - `401 {"error":"unauthorized"}`: missing or wrong password; `422 invalid_request`: bad id;
+  - `429 {"error":"rate_limited","retry_after_seconds":1}` + `Retry-After: 1` above 50 calls/s per auth pod.
+- **Redis unreachable:** chat asks auth's endpoint directly; any failure (error, timeout, `429`) → the send fails
+  and the app retries from its outbox.
+- **Rotating the internal password** (Secret `internal-api`, §7):
+  1. `AUTH_ACCEPTS` = `["old","new"]`, deploy, restart auth;
+  2. `CHAT_SENDS` = `new`, deploy, restart chat;
+  3. `AUTH_ACCEPTS` = `["new"]`, deploy, restart auth (the old one is refused from now on).
 
 ### 5.5 HTTP API conventions (all services)
 - JSON in and out. Errors: `{"error": "<machine_code>", "message": "<human text>"}`; clients branch on `error`,
@@ -226,6 +251,7 @@ copy (it never reads auth's database).
 | `auth-otp` | default | `OTP_PEPPER` (32 random bytes, hex) | auth-service: codes are stored as HMAC-SHA256(pepper, phone:code) |
 | `auth-sms` | default | `SMS_API_KEY` (Global SMS API key) | auth-service: sending SMS codes (env `GLOBALSMS_API_KEY`) |
 | `auth-jwt` | default | `JWT_PRIVATE_KEY` (Ed25519, PEM PKCS#8) (+ `JWT_PREVIOUS_PUBLIC_KEY` during rotation) | auth-service: signs access tokens |
+| `internal-api` | default | `AUTH_ACCEPTS` (JSON list of accepted passwords, normally one), `CHAT_SENDS` (the one chat-service sends) | auth-service accepts, chat-service sends: the internal endpoint (§5.4) |
 | `chat-db` | default | `CASSANDRA_USERNAME`, `CASSANDRA_PASSWORD` | chat-service (phase 9) |
 | `postgres-credentials` | database | `POSTGRES_PASSWORD`, `AUTH_DB_PASSWORD` | Postgres, backup job |
 | `cassandra-credentials` | chat-db | `ADMIN_PASSWORD`, `CHAT_APP_PASSWORD` | Cassandra setup/backup |
