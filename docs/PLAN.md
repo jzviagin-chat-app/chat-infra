@@ -446,7 +446,7 @@ Full detail: `auth-service/README.md`. Decided on 2026-10-12/13:
 | 6 | Cassandra for chat | ✅ done (restore drill passed) |
 | **7** | **Production auth-service** | 🔨 in progress: steps 1–7 and 9 ✅; step 8 ✅ (= phase 8, mobile app), step 10 (QR linking) later |
 | **8** | **Mobile app foundation** (first feature: login) | ✅ steps 1–4 (design, skeleton, CI, login, session, end-to-end trace) |
-| 9 | Real chat-service messaging | ⏳ |
+| 9 | Real chat-service messaging | 🔨 step 1 ✅; step 2 (gateway) built, PRs open |
 | 10+ | Later items (section 8) | ⏳ |
 
 ### Phase 5: Postgres for auth + backups ✅
@@ -554,8 +554,15 @@ Design decided 2026-12-10 (§4, §5.1, `ARCHITECTURE.md` §5). Build steps, each
 session and merged before the next:
 1. ✅ **auth-service** (deployed and verified 2026-12-15): the device-list cache (`devices:<user_id>`, per-user lock, `device_cache_dirty`, loop
    step, guarded internal endpoint) and the sign-out push to the device's gateway channel.
-2. **chat-service, gateway:** `/ws`, the `auth` frame (JWKS, protocol version), registry `conn:`, holder
-   channel, revoked checks, token renewal and expiry, keepalive, `signed_out`.
+2. 🔨 **chat-service, gateway** (built and tested 2026-12-18, chat-service PRs #3 skeleton + #4 gateway; this
+   PR's `k8s/chat.yaml` change deploys between them, see the change log): `/ws`, the `auth` frame (JWKS,
+   protocol version), registry `conn:`, holder channel, revoked checks with a local revoked list, token renewal
+   and expiry, keepalive, `signed_out`, limits, Redis outage mode (`RedisManager`), metrics on port 9100,
+   traces per frame. Contract: `ARCHITECTURE.md` §5.2–5.3, detail `chat-service/docs/GATEWAY.md`.
+   - **Right after step 2 (auth-service, short path):** stop writing `revoked:synced` (keep the per-minute
+     rewrite of the revoked keys: the gateway's local list relies on it), and retry the first Redis call after a
+     Redis restart (today it fails once with "Connection closed by server": the revoked rewrite is delayed a
+     minute and one `otp/request` got 503 in e2e). Then drop `revoked:synced` from `ARCHITECTURE.md` §4 / §5.1.
 3. **chat-service, conversations:** create 1:1 / group, members, the user's chat list.
 4. **chat-service, send:** membership check, history write, fan-out to every device's inbox (one conditional
    batch each, §5.1), ✓ after all inboxes.
@@ -565,9 +572,14 @@ session and merged before the next:
 Retry the first Cassandra connection (new pods are blocked for a few seconds).
 
 ### Open issues
-- **Protocol details (decide while building steps 2–5):** auth's part of the channels is decided
-  (`gateway:<gateway_id>`, `close_device`, `ARCHITECTURE.md` §5.3). Still open: the full frame list (so far `auth`, `ping` / `pong`,
-  `send`, `ack`, `deliver`, `auth_required`, `signed_out`, `upgrade_required`), close codes, Redis channel names.
+- **Protocol details:** the gateway's frames, close codes and channel messages are decided (step 2,
+  `ARCHITECTURE.md` §5.2–5.3, `chat-service/docs/GATEWAY.md`). Still open for steps 3–5: `send`, `ack`,
+  `deliver` and the sync frames.
+- **Chat's retry / circuit-breaker rules (steps 4–5)** for storing and delivering messages: the same approach
+  as the gateway's `RedisManager` (one generic manager per store, callers only report and decide).
+- **Step 4: a device-list fallback in memory?** chat could keep the last `devices:<user_id>` lists it read and
+  use them when Redis is down (today the plan is auth's endpoint). Risk: a stale list misses a new device,
+  which then gets that message only from history.
 
 ---
 
@@ -582,6 +594,28 @@ Retry the first Cassandra connection (new pods are blocked for a few seconds).
   - The numbering tests ran on one Cassandra node (replication 1): multi-node Paxos untested.
   - With E2E: senders re-send undelivered messages to a new device key (the server can't), a user-held key
     backup for history, protection against recycled phone numbers.
+- **Revocations pushed to every pod (decided 2026-12-18, very important for scale, done later):** today each
+  gateway pod fills its local revoked list with a `SCAN` of `revoked:device:*` every 5 min, which walks all of
+  db 2 and grows with it; replace it before db 2 grows large (e.g. past ~100k keys). Preferred: a Redis Stream:
+  auth `XADD revoked * device_id <id> revoked_at <t>` (trimmed to 17 min); each gateway `XREAD BLOCK` from its
+  last id (push and catch-up in one; at start it reads the last 17 min). Alternative: a pub/sub channel plus an
+  auth catch-up endpoint `GET /internal/revoked?since=…`. The pod holding a device then closes it itself, so
+  `close_device` and auth's `conn:` lookup can go. Rollout: auth first (additive), gateway e2e against auth's
+  branch locally, deploy auth then the gateway. `k8s/chat.yaml` gets the `internal-api` Secret (`CHAT_SENDS`) if
+  the endpoint is used (step 4 needs it anyway).
+- **Redis availability and size (2026-12-16/18):** Redis redundancy (Sentinel: primary + replica + sentinels;
+  the lb VM is the bigger single point of failure); size Redis `maxmemory` to the user and device count so
+  `allkeys-lru` never evicts revoked keys.
+- **Postgres read replica / automatic failover** (CloudNativePG or Patroni) for auth's database.
+- **E2E and accidental sign-out (discussed 2026-12-18):** today every sign-in is a new device id (empty inbox;
+  the new device syncs from history). Under Signal-style E2E the history is ciphertext for the old device's key,
+  so an accidental sign-out would lose it. Options (combine): (1) keep the device keypair on sign-out; a
+  re-sign-in proves the key (signed challenge) and auth returns the same device id, so the device gets its own
+  inbox back (a SIM-swap attacker on another phone has no key → still a new device; "sign out" then no longer
+  wipes the phone: add a separate "sign out and erase"); (2) an encrypted key/history backup (password or
+  recovery key; forgotten = history lost, like WhatsApp); (3) transfer from another linked device. With (1) a
+  reused id must pass the revoked checks: store the revocation time in `revoked:device:<did>` and refuse only
+  tokens with `iat` before it (a contract change for both services).
 - **Suggested by the auth-service session (2026-12-14, owner to decide):** Postgres
   `idle_in_transaction_session_timeout` (e.g. 60 s), so a connection abandoned inside a transaction never holds
   locks forever; a NetworkPolicy so only the ingress, chat pods and Prometheus can reach auth pods (a leaked
@@ -665,3 +699,4 @@ Retry the first Cassandra connection (new pods are blocked for a few seconds).
 | 2026-12-10 | Phase 9 design finished. Device list for fan-out owned by auth-service (`devices:<user_id>` in Redis db 2, per-user lock, dirty table + per-minute retry, guarded fallback endpoint); chat-service's `devices_by_user` and `device_inbox_seq` dropped. Tokens renewed on the socket, expiry checked on every frame and delivery; revoked checks on every message and every minute; keepalive; protocol version; no server-side dedup (apps drop known `msg_id`s per conversation). Build steps listed in §7 phase 9. (chat-infra) |
 | 2026-12-14 | Phase 9 step 1 (auth-service): `devices:<user_id>` written after every device change (per-user advisory lock, `device_cache_dirty` + per-minute retry, circuit breaker), internal endpoint `GET /internal/users/{id}/devices` (`X-Internal-Token`, a list of accepted passwords for rotation, 50/s per pod), sign-out push on `gateway:<gateway_id>` (`{"type":"close_device"}`). New SealedSecret `internal-api`; `REDIS_URL`, `SHARED_REDIS_URL`, `INTERNAL_API_TOKENS` now required by auth. New workflow rule: one entry point per kind of change. (auth-service, chat-infra) |
 | 2026-12-15 | Phase 9 step 1 done: auth-service `sha-fa7620ee63aa` live. Verified on production: the internal endpoint answers `401` without the password and `200 {"device_ids":[...]}` with it (and writes `devices:<user_id>`, TTL 86400); a sign-in rewrote the user's key with the new device without any endpoint call. Next: step 2, the gateway in chat-service. (chat-infra) |
+| 2026-12-18 | Phase 9 step 2 built (chat-service PRs #3, #4): the gateway (`/ws`, JWKS check, `conn:` registry, holder channel, sign-outs, renewal/expiry, limits, metrics on 9100, traces per frame). All Redis access through one generic `RedisManager` (open after 3 failures, a broken pub/sub connection or a lost probe; outage mode = forward only tokens < 120 s old, ends when Redis is back + one `resync`). Each gateway pod keeps a local revoked list (checks, `close_device`, `SCAN` at startup and every 5 min), so revoked devices stay refused while Redis is down or after it lost its data; `revoked:synced` is no longer read (auth stops writing it next). `k8s/chat.yaml`: `SHARED_REDIS_URL`, OTLP endpoint, metrics port 9100 + scrape annotations, startup probe 150 s; old `REDIS_URL`/`INSTANCE*`/`NODE_NAME` removed. Planned: revocations pushed to every pod (stream) before scale; Redis Sentinel and sizing; E2E sign-out notes. (chat-service, chat-infra) |

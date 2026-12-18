@@ -11,6 +11,10 @@ spec:
     metadata:
       labels:
         app: chat
+      annotations: # Prometheus scrapes /metrics on 9100 (8000 is public through the ingress)
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "9100"
+        prometheus.io/path: /metrics
     spec:
       nodeSelector:
         role: worker # never on the LB VM
@@ -27,27 +31,32 @@ spec:
           image: ghcr.io/jzviagin-chat-app/chat-service:sha-45e1d92c33f2
           ports:
             - containerPort: 8000
+            - name: metrics
+              containerPort: 9100
           env:
-            - name: POD_NAME
+            - name: POD_NAME # also the gateway id: conn:<device_id> values and channel gateway:<id>
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.name
-            - name: NODE_NAME
-              valueFrom:
-                fieldRef:
-                  fieldPath: spec.nodeName
-            - name: INSTANCE # what the greeting prints
-              value: "$(POD_NAME) on $(NODE_NAME)"
-            - name: INSTANCE_ID # unique per pod: names this instance's pub/sub channel inst:<id>
-              value: "$(POD_NAME)"
-            - name: REDIS_URL # the redis Service, found through cluster DNS
-              value: redis://redis:6379/0
+            - name: SHARED_REDIS_URL # required: the db shared with auth-service (ARCHITECTURE §5.1, §5.3)
+              value: redis://redis:6379/2
+            - name: OTEL_EXPORTER_OTLP_ENDPOINT
+              value: http://alloy.observability.svc:4317
+            # JWKS_URL defaults to http://auth:8000/auth/.well-known/jwks.json
           resources:
             requests:
               cpu: 250m
               memory: 128Mi
             limits:
               memory: 256Mi
+          # Startup waits up to 60 s for Redis (NetworkPolicy delay), then reads every revoked:device:* key
+          # before it serves: up to ~2 min. Liveness/readiness start only after this succeeds.
+          startupProbe:
+            httpGet:
+              path: /healthz
+              port: 8000
+            periodSeconds: 5
+            failureThreshold: 30 # 150 s
           readinessProbe:
             httpGet:
               path: /healthz
