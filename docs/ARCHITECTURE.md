@@ -4,7 +4,7 @@ The current shape of the whole system: which services exist, what each owns, how
 and the conventions every repo follows. **Keep it true:** when a change alters anything here, update this file
 in the same task (and add a row to the change log in `PLAN.md`). Plans and phases live in `PLAN.md`.
 
-Last updated: 2026-12-14 (auth-service: device lists, internal endpoint, sign-out push).
+Last updated: 2026-12-18 (chat-service: the gateway, phase 9 step 2).
 
 ---
 
@@ -14,7 +14,7 @@ Last updated: 2026-12-14 (auth-service: device lists, internal endpoint, sign-ou
 |---|---|---|
 | `chat-infra` | Terraform (Oracle Cloud), Kubernetes manifests (`k8s/`, deployed by Argo CD), hand-run jobs (`manual/`), **all system docs (`docs/`)**, the shared Claude Code workflow plugin (`plugins/chat-workflow/`) | live |
 | `auth-service` | Phone + SMS-code signup/login, devices, tokens. Python 3.14 / async FastAPI / Postgres | live: sign-up/login (`otp/request`, `otp/verify`, `register`), sessions (`token/refresh`, `logout`, `devices`), `jwks.json`; device lists for chat-service (`devices:<user_id>`, internal endpoint) and the sign-out push (phase 9 step 1); traces and metrics |
-| `chat-service` | WebSocket messaging. Will use the same stack as auth-service | placeholder (echo server) |
+| `chat-service` | WebSocket messaging, same stack as auth-service | gateway built (phase 9 step 2): `/ws` with token check, registry and holder channel, sign-outs, renewal/expiry, limits, Redis outage mode, local revoked list; the chat module is a stub (`send` → `unavailable`); traces and metrics |
 | `mobile-app` | The phone app (Expo / React Native + TypeScript). The real app's foundation; first feature: login | login and session (phase 8 steps 2–3): SMS code sign-in and registration against auth-service, signed in across restarts with token refresh, the devices list (remove other devices), sign-out; a W3C traceparent on every auth-service call (phase 8 step 4); CI. Expo SDK 58, Expo Router, MobX + TanStack Query |
 
 `main` is protected everywhere: changes arrive only through pull requests, admins included.
@@ -85,8 +85,15 @@ stateful things on `ops` (databases) or `lb` (Redis)**. A free (unpaid) tenancy 
 
 ### chat-service (`/`, WebSocket `/ws`)
 - Owns: inboxes, chat lists, conversation members, message history. Keyspace `chat` on Cassandra
-  (user `chat_app`). Uses Redis for the connection registry and pub/sub between instances.
-- Today: an echo WebSocket (`/ws`) and `/healthz`. The messaging design is in `PLAN.md` section 4.
+  (user `chat_app`). Uses Redis db 2 for the connection registry and the holder channels (§5.3).
+- Today: the gateway (`/ws`, §5.2) and `/healthz` (503 while the chat module is unhealthy); the chat module is
+  a stub. Requirements and schema (frames, close codes, envelope, Redis messages): `chat-service/docs/GATEWAY.md`.
+  The messaging design is in `PLAN.md` section 4.
+- Env (`k8s/chat.yaml`): `POD_NAME` (= the gateway id), `SHARED_REDIS_URL=redis://redis:6379/2` (required),
+  `OTEL_EXPORTER_OTLP_ENDPOINT`; `JWKS_URL` defaults to the in-cluster auth Service. Metrics on port 9100
+  (`METRICS_PORT`), never on 8000 (the ingress routes `/` to 8000, so everything there is public).
+- Startup: waits up to 60 s for Redis (NetworkPolicy delay), then reads every `revoked:device:*` key (the local
+  revoked list, §5.1) before it accepts sockets: up to ~2 min, so the startup probe allows 150 s.
 
 ## 4. Data ownership — each service owns its stores; no service reads another's
 
@@ -94,7 +101,7 @@ stateful things on `ops` (databases) or `lb` (Redis)**. A free (unpaid) tenancy 
 |---|---|---|---|
 | Postgres 17 | `postgres.database.svc.cluster.local:5432`, db `auth` | auth-service | live: `users`, `devices` (+ `role` `primary`/`linked`, one active primary per user by a partial unique index: migration 0004), `otp_challenges` (+ registration-token columns: 0003), `sms_daily_usage` (0002), `refresh_tokens` (migration 0005), `device_cache_dirty` (users whose device-list cache must be rewritten, §5.4; migration 0006); later `device_links` |
 | Cassandra 5.0.9 | `cassandra.chat-db.svc.cluster.local:9042`, keyspace `chat` | chat-service | `inbox_by_device`, `messages_by_conversation`, `conversation_seq`, `user_conversations`, `conversation_members` |
-| Redis 7.4 | `redis://redis:6379` (namespace default): db `0` chat, `1` auth, `2` shared between services | chat-service (db 0), auth-service (db 1), shared (db 2: written by auth-service, read by chat-service) | only rebuildable state: chat's connection registry and pub/sub; auth's per-phone / per-IP rate-limit counters (keys `auth:rl:…`); db 2: revoked devices (`revoked:device:<id>`, `revoked:synced`), device lists (`devices:<user_id>`, §5.4), registry and holder channels (§5.3) |
+| Redis 7.4 | `redis://redis:6379` (namespace default): db `0` chat, `1` auth, `2` shared between services | auth-service (db 1), shared (db 2: auth-service and chat-service); db 0 unused since the gateway | only rebuildable state: auth's per-phone / per-IP rate-limit counters (keys `auth:rl:…`); db 2: revoked devices (`revoked:device:<id>`, `revoked:synced`), device lists (`devices:<user_id>`, §5.4), registry and holder channels (§5.3) |
 | Object storage | `https://axmmbljjebqv.compat.objectstorage.il-jerusalem-1.oraclecloud.com` | infra | `chat-logs` (Loki), `chat-traces` (Tempo), `chat-backups` (`postgres/`, `cassandra/`); later media |
 
 Network rules: Redis accepts only pods `app=chat` and `app=auth`. Postgres accepts only pods `app=auth`
@@ -129,11 +136,17 @@ keep the old behaviour working until every consumer is updated.
   Redis db 2, after the Postgres commit:
   - `revoked:device:<device_id>` = "1", expiring 17 min after the revocation (15 min token lifetime + 30 s
     leeway + margin). Exists = refuse that device's tokens.
-  - `revoked:synced` = "1", rewritten by every auth pod each minute (expires after 3 min), together with the
-    keys of every device revoked in the last 17 min. Missing = Redis lost its data and the list may be incomplete.
+  - Every auth pod rewrites, each minute, the keys of every device revoked in the last 17 min (so a Redis that
+    lost its data gets them back within ~1 min). It also writes `revoked:synced` ("1", 3 min), which
+    chat-service no longer reads (2026-12-18); auth-service removes it next.
 
-  auth-service only writes these keys; chat-service only reads them. Redis down or marker missing: chat-service
-  accepts the token (risk accepted by the owner, 2026-11-02).
+  auth-service only writes these keys; chat-service only reads them. **Each gateway pod keeps a local revoked
+  list** (in memory, 17 min per device after it first saw it): filled from its revoked checks, from every
+  `close_device` push, and from a `SCAN` of `revoked:device:*` at startup and every 5 min. Checks look at the
+  local list first, then Redis. Redis down or after it lost its data: devices in the list stay refused, others
+  are accepted (risk accepted by the owner, 2026-11-02); a device signed out on another pod since the last scan
+  (≤5 min) is caught once auth's per-minute rewrite is back. Replacing the `SCAN` (it grows with all of db 2)
+  by pushing revocations to every pod is planned before scale (`PLAN.md` §8).
 - **Sign-out of a connected device (decided 2026-11-20; auth side live since phase 9 step 1, gateway side
   phase 9 step 2):** after writing `revoked:device:<id>` (also when that write failed), auth-service GETs
   `conn:<device_id>` (§5.3) and, if present, PUBLISHes `{"type":"close_device","device_id":"<uuid>"}` on
@@ -143,11 +156,17 @@ keep the old behaviour working until every consumer is updated.
   on connect: verify the token's signature → write `conn:<device_id>` → check `revoked:device:<id>` (if revoked:
   `signed_out`, close, remove the entry). Both sides write first and read the other's second, so a device
   reconnecting at the moment of revocation is caught by one of them. Known window: from the Postgres commit to
-  the close (milliseconds; up to ~1 min if auth's Redis write is delayed; up to 15 min if Redis is down).
+  the close (milliseconds; up to ~1 min if auth's Redis write is delayed; up to 15 min if Redis is down and the
+  device isn't in the gateway's local revoked list).
 
-### 5.2 WebSocket session (app ↔ gateway; planned, phase 9)
+### 5.2 WebSocket session (app ↔ gateway; live in chat-service since phase 9 step 2)
 The socket is held by the **gateway**, a separate module of chat-service for now (its own service later;
-`PLAN.md` §4.1). The protocol below doesn't change when it is split out.
+`PLAN.md` §4.1). The protocol below doesn't change when it is split out. The full frame list, error codes and
+close codes are in `chat-service/docs/GATEWAY.md` (protocol 1): server frames `auth_ok {exp}`, `pong`,
+`auth_required`, `signed_out`, `upgrade_required {min_protocol}`, `resync` (live pushes may have been missed:
+sync from the cursor), `error {error, message, ref}`; close codes 4001 auth timeout, 4002 invalid token,
+4003 token expired, 4004 signed out, 4005 upgrade required, 4006 replaced (the device connected again,
+here or on another pod), 4007 rate limited, 1009 frame too large, 1012 shutdown, 1013 try again.
 - Connect to `wss://<host>/ws`, then send `{"type":"auth","token":"<access token>"}` within 5 s, or the
   server closes the socket. Tokens never go in the URL (URLs end up in logs).
 - A signed-out device gets `{"type":"signed_out"}` and the socket is closed (live, or when it reconnects).
@@ -160,22 +179,33 @@ The socket is held by the **gateway**, a separate module of chat-service for now
   app and every delivery to it first checks `now < exp`: if expired, nothing is forwarded or pushed (messages
   wait in the inbox), the gateway sends `{"type":"auth_required"}` and closes the socket after ~30 s without a
   valid token. The app keeps unsent messages in its outbox and resends after the new token.
-- **Revoked checks:** `revoked:device:<did>` on connect, on every new token, on every message from the device,
-  and every minute for all connected devices (the keys live 17 min, so a lost "close" push is caught within
-  ~1 min). Redis down: accepted (§5.1).
-- **Keepalive:** the gateway tracks the last frame from each socket; after ~30 s of silence it sends a WebSocket
-  ping, after ~60–75 s with nothing it closes the socket and removes `conn:`. The app sends `{"type":"ping"}`
+- **Revoked checks:** the local revoked list, then `revoked:device:<did>`, on connect, on every new token, on
+  every message from the device, and every minute for all connected devices (the keys live 17 min, so a lost
+  "close" push is caught within ~1 min). A device added to the local list while connected is signed out at once.
+  Redis down: accepted unless in the local list (§5.1).
+- **Redis outage mode (decided 2026-12-16/18):** all Redis access goes through one generic `RedisManager`
+  (3 failed calls in a row, a broken pub/sub connection or a lost probe → open). While it is open the gateway
+  keeps sockets and accepts new ones, but forwards frames only for tokens issued less than 120 s ago; older ones
+  get `auth_required` (the app renews through auth, which checks Postgres). It ends as soon as Redis is back
+  and every `conn:` key is rewritten; then every socket gets one `resync`.
+- **Limits:** 20 frames/s per socket (burst 40; 10 refusals in a row → 4007); frames up to 16 KiB before
+  `auth`, 64 KiB after; at most 1000 sockets per pod still waiting for their `auth`.
+- **Keepalive:** the server sends a WebSocket ping every 20 s and closes the socket when no pong comes back
+  within 20 s (uvicorn's built-in keepalive: ASGI apps can't send ping frames), then removes `conn:`. The app sends `{"type":"ping"}`
   every ~30 s (React Native can't send ping frames) and reconnects when no `{"type":"pong"}` comes back.
 
-### 5.3 Reaching a device: registry and holder channels (Redis db 2; planned, phase 9)
+### 5.3 Reaching a device: registry and holder channels (Redis db 2; live since phase 9 step 2)
 The names below are a contract: auth-service (live) and chat-service must match them exactly.
 - `conn:<device_id>` → the id of the gateway (holder) with that device's socket: an opaque string chosen by
-  chat-service (e.g. its pod name). Written by the gateway after the token's signature is verified, TTL refreshed
-  by heartbeat, removed when the socket closes.
+  chat-service: its pod name (`POD_NAME`). Written by the gateway after the token's signature is verified
+  (`EX 90`), refreshed every 10 s by the gateway's heartbeat, removed when the socket closes (compare-and-delete).
+  The newest connection wins: a gateway whose key now names another gateway closes its socket (4006).
 - Each gateway instance subscribes to channel `gateway:<gateway_id>`. Messages there are compact JSON with a
   `type`:
   - from auth-service (§5.1): `{"type":"close_device","device_id":"<uuid>"}`;
-  - from chat-service: other `type`s (e.g. `deliver`, "deliver this frame to device X" after storing a message).
+  - from chat-service: other `type`s (e.g. `deliver`, "deliver this frame to device X" after storing a message);
+  - `{"type":"probe","id":"<random>"}`: published by the gateway on its own channel to check that its pub/sub
+    connection is alive (internal: no other service sends it).
   The gateway writes a delivered frame to the socket as is; ordering and gaps are handled by the device
   (`PLAN.md` §4.2).
 - Pub/sub keeps nothing: a message with no subscriber is dropped (the inbox and the revoked checks cover it).
@@ -232,12 +262,14 @@ copy (it never reads auth's database).
   traces (live): one per request, with spans for each Postgres query, Redis command and outgoing HTTP call;
   log lines inside a request carry `trace_id` and `span_id`. The mobile app sends a W3C `traceparent` (flag `01`)
   on every call to auth-service, which continues the trace (live); the app's own span isn't recorded yet.
-  Propagation between services (HTTP, WebSocket, Redis messages) stays planned (chat-service, phase 9). HAProxy records no spans
+  chat-service (live): one span per WebSocket frame and per holder-channel message, continuing the
+  `traceparent` the frame or message carries; the envelope to the chat module carries it on. HAProxy records no spans
   (HAProxy 3.2, no OpenTelemetry built in); it logs each request's `traceparent` value (§2).
-- **Metrics:** each service serves Prometheus metrics at `GET /metrics` (root path, not routed by the ingress)
-  and its pod template carries the `prometheus.io/scrape|port|path` annotations; Prometheus scrapes every 60 s.
-  Labels hold only fixed values (route template, status, outcome), never phone numbers, codes, tokens or ids.
-  Live for auth-service.
+- **Metrics:** each service serves Prometheus metrics at `GET /metrics` and its pod template carries the
+  `prometheus.io/scrape|port|path` annotations; Prometheus scrapes every 60 s. auth-service on its app port
+  (root path, not routed by the ingress); chat-service on its own port 9100, because the ingress routes `/` to
+  chat's port 8000. Labels hold only fixed values (route template, status, outcome), never phone numbers, codes,
+  tokens or ids. Live for both.
 - **Startup:** retry the first database connection: k3s's NetworkPolicy firewall blocks a brand-new pod for a
   few seconds. Settings come from env vars; `ENVIRONMENT` defaults to `prod`.
 - **Secrets:** only from Kubernetes Secrets, committed as SealedSecrets (`SECRETS.md`); never in code or images.
@@ -279,3 +311,4 @@ from their Mac. Hand-run jobs (setup, schema, restore drills) live in `manual/` 
 | Logs, traces, metrics, Grafana | `docs/OBSERVABILITY.md` |
 | Sealing secrets | `docs/SECRETS.md` |
 | auth-service internals | `auth-service/README.md` |
+| The gateway: frames, close codes, Redis messages, outage mode | `chat-service/docs/GATEWAY.md` |
