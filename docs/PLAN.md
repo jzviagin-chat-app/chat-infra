@@ -446,7 +446,7 @@ Full detail: `auth-service/README.md`. Decided on 2026-10-12/13:
 | 6 | Cassandra for chat | ✅ done (restore drill passed) |
 | **7** | **Production auth-service** | 🔨 in progress: steps 1–7 and 9 ✅; step 8 ✅ (= phase 8, mobile app), step 10 (QR linking) later |
 | **8** | **Mobile app foundation** (first feature: login) | ✅ steps 1–4 (design, skeleton, CI, login, session, end-to-end trace) |
-| 9 | Real chat-service messaging | 🔨 step 1 ✅; step 2 (gateway) built, PRs open |
+| 9 | Real chat-service messaging | 🔨 step 1 ✅; step 2 (gateway) ✅; next: step 3 (conversations) |
 | 10+ | Later items (section 8) | ⏳ |
 
 ### Phase 5: Postgres for auth + backups ✅
@@ -554,8 +554,8 @@ Design decided 2026-12-10 (§4, §5.1, `ARCHITECTURE.md` §5). Build steps, each
 session and merged before the next:
 1. ✅ **auth-service** (deployed and verified 2026-12-15): the device-list cache (`devices:<user_id>`, per-user lock, `device_cache_dirty`, loop
    step, guarded internal endpoint) and the sign-out push to the device's gateway channel.
-2. 🔨 **chat-service, gateway** (built and tested 2026-12-18, chat-service PRs #3 skeleton + #4 gateway; this
-   PR's `k8s/chat.yaml` change deploys between them, see the change log): `/ws`, the `auth` frame (JWKS,
+2. ✅ **chat-service, gateway** (deployed and verified 2026-12-20, image `sha-9071a59547ba`; chat-service
+   PRs #3 skeleton + #4 gateway): `/ws`, the `auth` frame (JWKS,
    protocol version), registry `conn:`, holder channel, revoked checks with a local revoked list, token renewal
    and expiry, keepalive, `signed_out`, limits, Redis outage mode (`RedisManager`), metrics on port 9100,
    traces per frame. Contract: `ARCHITECTURE.md` §5.2–5.3, detail `chat-service/docs/GATEWAY.md`.
@@ -700,3 +700,4 @@ Retry the first Cassandra connection (new pods are blocked for a few seconds).
 | 2026-12-14 | Phase 9 step 1 (auth-service): `devices:<user_id>` written after every device change (per-user advisory lock, `device_cache_dirty` + per-minute retry, circuit breaker), internal endpoint `GET /internal/users/{id}/devices` (`X-Internal-Token`, a list of accepted passwords for rotation, 50/s per pod), sign-out push on `gateway:<gateway_id>` (`{"type":"close_device"}`). New SealedSecret `internal-api`; `REDIS_URL`, `SHARED_REDIS_URL`, `INTERNAL_API_TOKENS` now required by auth. New workflow rule: one entry point per kind of change. (auth-service, chat-infra) |
 | 2026-12-15 | Phase 9 step 1 done: auth-service `sha-fa7620ee63aa` live. Verified on production: the internal endpoint answers `401` without the password and `200 {"device_ids":[...]}` with it (and writes `devices:<user_id>`, TTL 86400); a sign-in rewrote the user's key with the new device without any endpoint call. Next: step 2, the gateway in chat-service. (chat-infra) |
 | 2026-12-18 | Phase 9 step 2 built (chat-service PRs #3, #4): the gateway (`/ws`, JWKS check, `conn:` registry, holder channel, sign-outs, renewal/expiry, limits, metrics on 9100, traces per frame). All Redis access through one generic `RedisManager` (open after 3 failures, a broken pub/sub connection or a lost probe; outage mode = forward only tokens < 120 s old, ends when Redis is back + one `resync`). Each gateway pod keeps a local revoked list (checks, `close_device`, `SCAN` at startup and every 5 min), so revoked devices stay refused while Redis is down or after it lost its data; `revoked:synced` is no longer read (auth stops writing it next). `k8s/chat.yaml`: `SHARED_REDIS_URL`, OTLP endpoint, metrics port 9100 + scrape annotations, startup probe 150 s; old `REDIS_URL`/`INSTANCE*`/`NODE_NAME` removed. Planned: revocations pushed to every pod (stream) before scale; Redis Sentinel and sizing; E2E sign-out notes. (chat-service, chat-infra) |
+| 2026-12-20 | Phase 9 step 2 done: the gateway is live (chat-service `sha-9071a59547ba`). Verified on production: no `auth` frame → `auth_timeout`, close 4001; a bad token → `invalid_token`, close 4002; with a real token: `auth_ok`, `pong`, renewal → `auth_ok`, `send` → `unavailable` (the chat module is a stub), a second socket for the same device → `replaced` on the first; `/healthz` 200; metrics on port 9100 from both pods, Prometheus `up` = 1 for both; frame traces in Tempo (`service.name = chat-service`). Not tested yet: renewal with a newer token (the app will), the 4006 close code itself. Billing: A1 still €0 after 1,613 OCPU-h / 9,677 GB-h this month (past the 1,500 / 9,000 of free tenancies), so the 3,000 / 18,000 allowance of Pay As You Go accounts applies; other charges ~€0.18 (mostly Object Storage requests). Next: the auth-service follow-up, then step 3. (chat-infra) |
