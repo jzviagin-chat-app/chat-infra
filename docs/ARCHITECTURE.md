@@ -4,7 +4,7 @@ The current shape of the whole system: which services exist, what each owns, how
 and the conventions every repo follows. **Keep it true:** when a change alters anything here, update this file
 in the same task (and add a row to the change log in `PLAN.md`). Plans and phases live in `PLAN.md`.
 
-Last updated: 2026-12-20 (chat-service: the gateway live, phase 9 step 2).
+Last updated: 2026-12-21 (auth-service: `revoked:synced` removed, Redis retry; phase 9 step 2 follow-up).
 
 ---
 
@@ -101,7 +101,7 @@ stateful things on `ops` (databases) or `lb` (Redis)**. A free (unpaid) tenancy 
 |---|---|---|---|
 | Postgres 17 | `postgres.database.svc.cluster.local:5432`, db `auth` | auth-service | live: `users`, `devices` (+ `role` `primary`/`linked`, one active primary per user by a partial unique index: migration 0004), `otp_challenges` (+ registration-token columns: 0003), `sms_daily_usage` (0002), `refresh_tokens` (migration 0005), `device_cache_dirty` (users whose device-list cache must be rewritten, §5.4; migration 0006); later `device_links` |
 | Cassandra 5.0.9 | `cassandra.chat-db.svc.cluster.local:9042`, keyspace `chat` | chat-service | `inbox_by_device`, `messages_by_conversation`, `conversation_seq`, `user_conversations`, `conversation_members` |
-| Redis 7.4 | `redis://redis:6379` (namespace default): db `0` chat, `1` auth, `2` shared between services | auth-service (db 1), shared (db 2: auth-service and chat-service); db 0 unused since the gateway | only rebuildable state: auth's per-phone / per-IP rate-limit counters (keys `auth:rl:…`); db 2: revoked devices (`revoked:device:<id>`, `revoked:synced`), device lists (`devices:<user_id>`, §5.4), registry and holder channels (§5.3) |
+| Redis 7.4 | `redis://redis:6379` (namespace default): db `0` chat, `1` auth, `2` shared between services | auth-service (db 1), shared (db 2: auth-service and chat-service); db 0 unused since the gateway | only rebuildable state: auth's per-phone / per-IP rate-limit counters (keys `auth:rl:…`); db 2: revoked devices (`revoked:device:<id>`), device lists (`devices:<user_id>`, §5.4), registry and holder channels (§5.3) |
 | Object storage | `https://axmmbljjebqv.compat.objectstorage.il-jerusalem-1.oraclecloud.com` | infra | `chat-logs` (Loki), `chat-traces` (Tempo), `chat-backups` (`postgres/`, `cassandra/`); later media |
 
 Network rules: Redis accepts only pods `app=chat` and `app=auth`. Postgres accepts only pods `app=auth`
@@ -137,8 +137,8 @@ keep the old behaviour working until every consumer is updated.
   - `revoked:device:<device_id>` = "1", expiring 17 min after the revocation (15 min token lifetime + 30 s
     leeway + margin). Exists = refuse that device's tokens.
   - Every auth pod rewrites, each minute, the keys of every device revoked in the last 17 min (so a Redis that
-    lost its data gets them back within ~1 min). It also writes `revoked:synced` ("1", 3 min), which
-    chat-service no longer reads (2026-12-18); auth-service removes it next.
+    lost its data gets them back within ~1 min). After a dropped Redis connection (e.g. a Redis restart),
+    the first failed call is retried once.
 
   auth-service only writes these keys; chat-service only reads them. **Each gateway pod keeps a local revoked
   list** (in memory, 17 min per device after it first saw it): filled from its revoked checks, from every
