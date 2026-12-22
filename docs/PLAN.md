@@ -446,7 +446,7 @@ Full detail: `auth-service/README.md`. Decided on 2026-10-12/13:
 | 6 | Cassandra for chat | ✅ done (restore drill passed) |
 | **7** | **Production auth-service** | 🔨 in progress: steps 1–7 and 9 ✅; step 8 ✅ (= phase 8, mobile app), step 10 (QR linking) later |
 | **8** | **Mobile app foundation** (first feature: login) | ✅ steps 1–4 (design, skeleton, CI, login, session, end-to-end trace) |
-| 9 | Real chat-service messaging | 🔨 step 1 ✅; step 2 (gateway) ✅; next: step 3 (prerequisites for the chat module) |
+| 9 | Real chat-service messaging | 🔨 steps 1–3 ✅; next: step 4 (create a conversation) |
 | 10+ | Later items (section 8) | ⏳ |
 
 ### Phase 5: Postgres for auth + backups ✅
@@ -563,11 +563,13 @@ session and merged before the next:
      written (the per-minute rewrite of the revoked keys stays); the first Redis call after a restart is retried.
 Decided 2026-12-22 (`ARCHITECTURE.md` §5.6): 1:1 only for now, small steps, each tested end to end over the
 socket plus Cassandra before the app uses it:
-3. **Prerequisites:** auth-service's internal endpoint answers `404 unknown_user` for an unknown user and writes
-   no key (§5.4); schema: `payload_ver` on `inbox_by_device` and `messages_by_conversation`, `first_bucket` on
+3. ✅ **Prerequisites** (done 2026-12-22): auth-service's devices endpoint answers `404 unknown_user` for an
+   unknown user and writes no key (auth-service #19, `sha-43ace3f173b9`); new user check
+   `GET /internal/users/{user_id}` → `active` / `blocked` / `404` (auth-service #20, `sha-42895e99a46b`); schema
+   (applied and checked 2026-12-22): `payload_ver` on `inbox_by_device` and `messages_by_conversation`, `first_bucket` on
    `conversation_seq` (`manual/cassandra-schema.yaml`).
 4. **chat-service, create:** `create_conversation {user_id}` → `result {conv_id}`; the computed 1:1 id; refuses
-   `unknown_user`; repeatable without side effects.
+   `unknown_user` (auth's user check); decide what it does for a `blocked` user; repeatable without side effects.
 5. **chat-service, send:** membership check, history write, ✓ = `result {msg_id, seq}` once the history is
    written; the gateway's frame limit raised to ~600 KiB.
 6. **chat-service, fan-out:** every device of every member (sender's included) gets an inbox row (one conditional
@@ -606,6 +608,12 @@ Retry the first Cassandra connection (new pods are blocked for a few seconds).
   - Read receipts: a `read {conv_id, upto_seq}` request, `last_read` per (conversation, user), pushed to the
     other members (the `seq` in `deliver` makes it possible).
   - Media over HTTPS (local JWT check + revoked lookup), referenced from the message payload.
+- **Device lists kept inside chat-service** (owner's wish, 2026-12-22, not scheduled): auth pushes every change of
+  a user's device list (login, logout, device removed, new primary, refresh-token reuse) to chat-service; chat keeps
+  its own cache and on a miss asks `GET /internal/users/{id}/devices`. Replaces `devices:<user_id>` and auth's write
+  step and `device_cache_dirty` for it (`ARCHITECTURE.md` §5.4). To design then: the push transport (pub/sub,
+  Redis Stream or HTTP), catching up after missed pushes, the per-pod cache; the planned "revocations pushed to
+  every pod" stream may carry it.
 - **Left out of phase 9 on purpose (2026-12-10), none needs a redesign:**
   - ✓✓ delivery (from the devices' cumulative acks; the inbox rows already hold `msg_id` and
     `sender_device_id`) and read receipts; typing / online.
@@ -725,3 +733,4 @@ Retry the first Cassandra connection (new pods are blocked for a few seconds).
 | 2026-12-20 | Phase 9 step 2 done: the gateway is live (chat-service `sha-9071a59547ba`). Verified on production: no `auth` frame → `auth_timeout`, close 4001; a bad token → `invalid_token`, close 4002; with a real token: `auth_ok`, `pong`, renewal → `auth_ok`, `send` → `unavailable` (the chat module is a stub), a second socket for the same device → `replaced` on the first; `/healthz` 200; metrics on port 9100 from both pods, Prometheus `up` = 1 for both; frame traces in Tempo (`service.name = chat-service`). Not tested yet: renewal with a newer token (the app will), the 4006 close code itself. Billing: A1 still €0 after 1,613 OCPU-h / 9,677 GB-h this month (past the 1,500 / 9,000 of free tenancies), so the 3,000 / 18,000 allowance of Pay As You Go accounts applies; other charges ~€0.18 (mostly Object Storage requests). Next: the auth-service follow-up, then step 3. (chat-infra) |
 | 2026-12-21 | Phase 9 step 2 follow-up done: auth-service `sha-b885d88fa633` no longer writes `revoked:synced` (gone from code, Redis and docs; the per-minute rewrite of `revoked:device:*` stays, the gateway's local revoked list relies on it) and retries the first Redis call after a dropped connection. Next: step 3, conversations (chat-service). (auth-service, chat-infra) |
 | 2026-12-22 | Chat module design (phase 9 steps 3–9, `ARCHITECTURE.md` §5.6): 1:1 only for now; every chat action over the socket (the gateway stays the only token check; generic request → `result`/`error` by `ref`, `unknown_type`); the 1:1 `conv_id` is computed from the sorted pair (UUIDv8, SHA-256, a fixed namespace); `create_conversation` refuses unknown users (auth `404 unknown_user`) and never resets the numbering; messages are `payload_ver` + an opaque payload (≤ 512 KiB; frames after `auth` → ~600 KiB); history bucket by server time, first bucket stored; fan-out includes the sending device; `deliver` carries the conversation `seq` (read receipts later). Steps: prerequisites, create, send, fan-out, deliver + sync, app, lookup by phone. Schema: `payload_ver`, `first_bucket`. Later list: groups, contact sync, profile by id, changed and recycled numbers, read receipts, media. (chat-infra) |
+| 2026-12-22 | Phase 9 step 3 done. auth-service #19 (`sha-43ace3f173b9`): the devices endpoint answers `404 unknown_user` for an unknown user, writes no key and deletes a stale one; every write path checks the user exists under its lock. auth-service #20 (`sha-42895e99a46b`): new `GET /internal/users/{user_id}` → `200 {user_id, status: active|blocked}` / `404 unknown_user`, Postgres only; one per-pod 50/s limit shared by all `/internal/*`. Schema: `payload_ver` and `first_bucket` applied and checked. Later list: device lists kept inside chat-service. Next: step 4, `create_conversation`. (auth-service, chat-infra) |

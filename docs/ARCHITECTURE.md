@@ -4,7 +4,7 @@ The current shape of the whole system: which services exist, what each owns, how
 and the conventions every repo follows. **Keep it true:** when a change alters anything here, update this file
 in the same task (and add a row to the change log in `PLAN.md`). Plans and phases live in `PLAN.md`.
 
-Last updated: 2026-12-22 (chat module design: conversations and messages, §5.6; phase 9 steps 3–9).
+Last updated: 2026-12-22 (auth-service: `unknown_user` and the user check, phase 9 step 3; chat module design §5.6).
 
 ---
 
@@ -13,7 +13,7 @@ Last updated: 2026-12-22 (chat module design: conversations and messages, §5.6;
 | Repo | What | Status |
 |---|---|---|
 | `chat-infra` | Terraform (Oracle Cloud), Kubernetes manifests (`k8s/`, deployed by Argo CD), hand-run jobs (`manual/`), **all system docs (`docs/`)**, the shared Claude Code workflow plugin (`plugins/chat-workflow/`) | live |
-| `auth-service` | Phone + SMS-code signup/login, devices, tokens. Python 3.14 / async FastAPI / Postgres | live: sign-up/login (`otp/request`, `otp/verify`, `register`), sessions (`token/refresh`, `logout`, `devices`), `jwks.json`; device lists for chat-service (`devices:<user_id>`, internal endpoint) and the sign-out push (phase 9 step 1); traces and metrics |
+| `auth-service` | Phone + SMS-code signup/login, devices, tokens. Python 3.14 / async FastAPI / Postgres | live: sign-up/login (`otp/request`, `otp/verify`, `register`), sessions (`token/refresh`, `logout`, `devices`), `jwks.json`; device lists for chat-service (`devices:<user_id>`, internal endpoint) and the sign-out push (phase 9 step 1); internal user check `GET /internal/users/{user_id}` (phase 9 step 3); traces and metrics |
 | `chat-service` | WebSocket messaging, same stack as auth-service | gateway live (phase 9 step 2): `/ws` with token check, registry and holder channel, sign-outs, renewal/expiry, limits, Redis outage mode, local revoked list; the chat module is a stub (`send` → `unavailable`); traces and metrics |
 | `mobile-app` | The phone app (Expo / React Native + TypeScript). The real app's foundation; first feature: login | login and session (phase 8 steps 2–3): SMS code sign-in and registration against auth-service, signed in across restarts with token refresh, the devices list (remove other devices), sign-out; a W3C traceparent on every auth-service call (phase 8 step 4); CI. Expo SDK 58, Expo Router, MobX + TanStack Query |
 
@@ -70,7 +70,8 @@ stateful things on `ops` (databases) or `lb` (Redis)**. A free (unpaid) tenancy 
   Live today: `GET /healthz`, `GET /auth/healthz`, `POST /auth/otp/request`,
   `POST /auth/otp/verify` (platform `ios`/`android` only), `POST /auth/register`, `POST /auth/token/refresh`,
   `POST /auth/logout`, `GET /auth/devices`, `DELETE /auth/devices/{id}`, `GET /auth/.well-known/jwks.json`,
-  and, cluster-internal only (not routed by the ingress), `GET /internal/users/{user_id}/devices` (§5.4).
+  and, cluster-internal only (not routed by the ingress), `GET /internal/users/{user_id}/devices` and
+  `GET /internal/users/{user_id}` (§5.4).
 - Gets `DATABASE_URL` from Secret `auth-db`, `OTP_PEPPER` from Secret `auth-otp` (HMAC key for SMS codes),
   `GLOBALSMS_API_KEY` from Secret `auth-sms`, `JWT_PRIVATE_KEY` from Secret `auth-jwt`, `SMS_PROVIDER=globalsms` and
   `REDIS_URL=redis://redis:6379/1` (rate limits),
@@ -231,11 +232,20 @@ copy (it never reads auth's database).
   tying up auth's database connections.
 - **Internal endpoint** (cluster-internal, not routed by the ingress):
   `GET http://auth:8000/internal/users/{user_id}/devices`, header `X-Internal-Token: <password>`:
-  - `200 {"device_ids":[...]}`: also writes the key; an unknown user → `[]` today; planned (phase 9 step 3):
-    `404 {"error":"unknown_user"}` and no key written, so "no such user" and "no devices" differ; still `200` from Postgres when Redis
-    is down;
-  - `401 {"error":"unauthorized"}`: missing or wrong password; `422 invalid_request`: bad id;
-  - `429 {"error":"rate_limited","retry_after_seconds":1}` + `Retry-After: 1` above 50 calls/s per auth pod.
+  - `200 {"device_ids":[...]}` (oldest first, `[]` for a user with no devices): also writes the key;
+  - `404 {"error":"unknown_user","message":…}` for an unknown user (live since `sha-43ace3f173b9`, phase 9 step 3):
+    no key written, and a stale `devices:<user_id>` for that id is deleted. Every write path (after a device
+    change, the per-minute loop, the endpoint) goes through one write step that checks under the user's lock
+    that the user exists, and deletes the key instead of writing it if not;
+  - still `200` / `404` from Postgres when Redis is down;
+  - `401 {"error":"unauthorized"}`: missing or wrong password (checked first); `422 invalid_request`: bad id;
+  - `429 {"error":"rate_limited","retry_after_seconds":1}` + `Retry-After: 1`: one per-pod counter shared by all
+    `/internal/*` endpoints, 50 calls/s per auth pod in total (`INTERNAL_DEVICE_LOAD_MAX_PER_SECOND`).
+- **User check** (live since `sha-42895e99a46b`, phase 9 step 3): `GET http://auth:8000/internal/users/{user_id}`,
+  same header, guard, 401 / 422 / 429 as above; Postgres only (no Redis, no key written or deleted):
+  - `200 {"user_id":"…","status":"active"|"blocked"}` (a blocked user is not hidden; chat decides);
+  - `404 {"error":"unknown_user","message":…}`.
+  An object, not a boolean: "profile by id" later adds `display_name`, `phone` and status `deleted`.
 - **Redis unreachable:** chat asks auth's endpoint directly; any failure (error, timeout, `429`) → the send fails
   and the app retries from its outbox.
 - **Rotating the internal password** (Secret `internal-api`, §7):
@@ -267,8 +277,9 @@ number (chat tables, frames, messages), so number changes and deleted accounts s
   for a chat with yourself). The same two people always get the same `conv_id`: no pair table, no lookup, two
   parallel creates write the same id. Groups (later): random ids. The id is not a secret: every action checks
   `conversation_members`.
-- **`create_conversation {"user_id":…}` → `result {"conv_id":…}`** (step 4). Refused with `unknown_user` when
-  auth doesn't know the user (§5.4). Writes `conversation_seq` with `IF NOT EXISTS` (`last_seq` 0, `first_bucket`
+- **`create_conversation {"user_id":…}` → `result {"conv_id":…}`** (step 4). When the conversation is new,
+  chat checks the other user once with auth's `GET /internal/users/{user_id}` (§5.4): `404` → `unknown_user`;
+  `blocked` → decided in step 4. Writes `conversation_seq` with `IF NOT EXISTS` (`last_seq` 0, `first_bucket`
   = the current month), then `conversation_members` and `user_conversations` for both users with the stored
   creation time, so a repeated create changes nothing (above all, never resets the numbering).
 - **Message:** `msg_id` (UUIDv7, made by the app), `created_at` (the app's clock, accepted within ±24 h),
