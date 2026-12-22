@@ -54,9 +54,9 @@ Useful: `DESCRIBE KEYSPACE chat;`, `SELECT * FROM chat.<table> LIMIT 10;`, `exit
 ## Tables (keyspace `chat`)
 | Table | Key | Notes |
 |---|---|---|
-| `inbox_by_device` | device → inbox_seq | 30-day TTL + TimeWindowCompaction: rows expire, nothing deletes them one by one; static `last_seq` + `inbox_id` (numbering, `PLAN.md` §5.1) |
-| `messages_by_conversation` | (conversation, month) → seq desc | full history |
-| `conversation_seq` | conversation | last history number handed out |
+| `inbox_by_device` | device → inbox_seq | 30-day TTL + TimeWindowCompaction: rows expire, nothing deletes them one by one; static `last_seq` + `inbox_id` (numbering, `PLAN.md` §5.1); `payload_ver` |
+| `messages_by_conversation` | (conversation, month) → seq desc | full history; `payload_ver` |
+| `conversation_seq` | conversation | last history number handed out; `first_bucket` (first history month, written at create) |
 | `user_conversations` | user → conversation | chat list |
 | `conversation_members` | conversation → user | fan-out |
 
