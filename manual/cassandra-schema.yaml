@@ -91,6 +91,12 @@ data:
     ALTER TABLE chat.inbox_by_device ADD IF NOT EXISTS inbox_id uuid STATIC;
     DROP TABLE IF EXISTS chat.device_inbox_seq;
     DROP TABLE IF EXISTS chat.devices_by_user;
+
+    -- 2026-12-22 (chat module design, ARCHITECTURE.md 5.6): the payload's format version travels with every
+    -- message; a conversation stores its first history month so reading history knows where to stop.
+    ALTER TABLE chat.inbox_by_device ADD IF NOT EXISTS payload_ver int;
+    ALTER TABLE chat.messages_by_conversation ADD IF NOT EXISTS payload_ver int;
+    ALTER TABLE chat.conversation_seq ADD IF NOT EXISTS first_bucket int;
 ---
 apiVersion: v1
 kind: Pod

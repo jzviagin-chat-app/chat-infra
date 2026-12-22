@@ -4,7 +4,7 @@ The current shape of the whole system: which services exist, what each owns, how
 and the conventions every repo follows. **Keep it true:** when a change alters anything here, update this file
 in the same task (and add a row to the change log in `PLAN.md`). Plans and phases live in `PLAN.md`.
 
-Last updated: 2026-12-21 (auth-service: `revoked:synced` removed, Redis retry; phase 9 step 2 follow-up).
+Last updated: 2026-12-22 (chat module design: conversations and messages, §5.6; phase 9 steps 3–9).
 
 ---
 
@@ -171,6 +171,7 @@ here or on another pod), 4007 rate limited, 1009 frame too large, 1012 shutdown,
   server closes the socket. Tokens never go in the URL (URLs end up in logs).
 - A signed-out device gets `{"type":"signed_out"}` and the socket is closed (live, or when it reconnects).
 - The device's messages are handled one at a time: the next one is forwarded after the previous one's ✓.
+- **Requests and replies** (chat actions, §5.6): `{type, ref, …}` → `result` or `error` with the same `ref`.
 - **Protocol version:** the `auth` frame carries `"protocol": <n>`. Both sides ignore unknown fields and frame
   types (adding is never breaking). A breaking change gets a new number; the gateway serves old and new for a
   while, then answers old apps `{"type":"upgrade_required"}` and closes.
@@ -189,7 +190,7 @@ here or on another pod), 4007 rate limited, 1009 frame too large, 1012 shutdown,
   get `auth_required` (the app renews through auth, which checks Postgres). It ends as soon as Redis is back
   and every `conn:` key is rewritten; then every socket gets one `resync`.
 - **Limits:** 20 frames/s per socket (burst 40; 10 refusals in a row → 4007); frames up to 16 KiB before
-  `auth`, 64 KiB after; at most 1000 sockets per pod still waiting for their `auth`.
+  `auth`, 64 KiB after (~600 KiB from phase 9 step 5, §5.6); at most 1000 sockets per pod still waiting for their `auth`.
 - **Keepalive:** the server sends a WebSocket ping every 20 s and closes the socket when no pong comes back
   within 20 s (uvicorn's built-in keepalive: ASGI apps can't send ping frames), then removes `conn:`. The app sends `{"type":"ping"}`
   every ~30 s (React Native can't send ping frames) and reconnects when no `{"type":"pong"}` comes back.
@@ -230,7 +231,8 @@ copy (it never reads auth's database).
   tying up auth's database connections.
 - **Internal endpoint** (cluster-internal, not routed by the ingress):
   `GET http://auth:8000/internal/users/{user_id}/devices`, header `X-Internal-Token: <password>`:
-  - `200 {"device_ids":[...]}`: also writes the key; an unknown user → `[]`; still `200` from Postgres when Redis
+  - `200 {"device_ids":[...]}`: also writes the key; an unknown user → `[]` today; planned (phase 9 step 3):
+    `404 {"error":"unknown_user"}` and no key written, so "no such user" and "no devices" differ; still `200` from Postgres when Redis
     is down;
   - `401 {"error":"unauthorized"}`: missing or wrong password; `422 invalid_request`: bad id;
   - `429 {"error":"rate_limited","retry_after_seconds":1}` + `Retry-After: 1` above 50 calls/s per auth pod.
@@ -250,6 +252,40 @@ copy (it never reads auth's database).
   A `429` or `503` that knows the wait also sends `Retry-After`.
 - Health: `GET /healthz` (Kubernetes probes) and `GET /<prefix>/healthz` (through the ingress).
 - Phone numbers are always E.164 (`+972501234567`).
+
+### 5.6 Conversations and messages (planned; decided 2026-12-22, phase 9 steps 3–7)
+1:1 only for now; groups later reuse the same tables and send path. Identity is always `user_id`, never a phone
+number (chat tables, frames, messages), so number changes and deleted accounts stay auth's concern.
+- **Every chat action goes over the socket.** The gateway is the only token / revocation check and routes each
+  frame type to the service that owns it; services get the verified `user_id` / `device_id` in the envelope.
+  - Request: `{"type":"<operation>","ref":"<chosen by the app>", …}`.
+  - Reply: `{"type":"result","ref":…, …}` or `{"type":"error","ref":…,"error":"<code>","message":…}`.
+  - A request with a `ref` and an unknown `type` → `error unknown_type` (other unknown frames stay ignored).
+  - Later HTTP (media): a local JWT check plus `EXISTS revoked:device:<id>` per request.
+- **1:1 conversation id (permanent, never change):** UUIDv8 made from SHA-256 of the namespace
+  `0045266c-9a87-42c3-b43e-7fab865881c3` followed by `"<lower user_id>:<higher user_id>"` (the two ids sorted as UUIDs; the same id
+  for a chat with yourself). The same two people always get the same `conv_id`: no pair table, no lookup, two
+  parallel creates write the same id. Groups (later): random ids. The id is not a secret: every action checks
+  `conversation_members`.
+- **`create_conversation {"user_id":…}` → `result {"conv_id":…}`** (step 4). Refused with `unknown_user` when
+  auth doesn't know the user (§5.4). Writes `conversation_seq` with `IF NOT EXISTS` (`last_seq` 0, `first_bucket`
+  = the current month), then `conversation_members` and `user_conversations` for both users with the stored
+  creation time, so a repeated create changes nothing (above all, never resets the numbering).
+- **Message:** `msg_id` (UUIDv7, made by the app), `created_at` (the app's clock, accepted within ±24 h),
+  `payload_ver` (int) and `payload` (opaque: the server never reads it; content type, text and media references
+  are inside; E2E ciphertext later). Server-made messages later get their own `payload_ver`. Limits: the app
+  allows 65,536 characters of text; the server refuses a `payload` over 512 KiB; the gateway's frame limit after
+  `auth` becomes ~600 KiB (step 5). Media goes over HTTPS to object storage; the message holds a reference.
+- **`send {"conv_id","msg_id","created_at","payload_ver","payload"}` → `result {"msg_id","seq"}`** = ✓.
+  Errors: `not_member`, `too_large`, `bad_created_at`, `unavailable` (the app keeps the message in its outbox).
+  No server-side dedup (§5.1 of `PLAN.md`). History month bucket = the server's time.
+- **Fan-out** (step 6): to every device of every member, the sending device included (the app drops its own copy
+  by `msg_id`); ✓ only after every inbox is written.
+- **`deliver`** (step 7) carries `inbox_id`, `inbox_seq`, `conv_id`, `seq` (the conversation's number: read
+  receipts later use it), `msg_id`, `sender_user_id`, `sender_device_id`, `created_at`, `payload_ver`, `payload`.
+  Sync ("everything after my cursor") and cumulative acks: frames defined in step 7.
+- No chat-list request for now (the device keeps its list); `user_conversations` is written anyway, for
+  restoring a new device later.
 
 ## 6. Conventions every service follows
 

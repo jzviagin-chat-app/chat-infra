@@ -446,7 +446,7 @@ Full detail: `auth-service/README.md`. Decided on 2026-10-12/13:
 | 6 | Cassandra for chat | ✅ done (restore drill passed) |
 | **7** | **Production auth-service** | 🔨 in progress: steps 1–7 and 9 ✅; step 8 ✅ (= phase 8, mobile app), step 10 (QR linking) later |
 | **8** | **Mobile app foundation** (first feature: login) | ✅ steps 1–4 (design, skeleton, CI, login, session, end-to-end trace) |
-| 9 | Real chat-service messaging | 🔨 step 1 ✅; step 2 (gateway) ✅; next: step 3 (conversations) |
+| 9 | Real chat-service messaging | 🔨 step 1 ✅; step 2 (gateway) ✅; next: step 3 (prerequisites for the chat module) |
 | 10+ | Later items (section 8) | ⏳ |
 
 ### Phase 5: Postgres for auth + backups ✅
@@ -561,27 +561,51 @@ session and merged before the next:
    traces per frame. Contract: `ARCHITECTURE.md` §5.2–5.3, detail `chat-service/docs/GATEWAY.md`.
    - ✅ **Follow-up (auth-service, deployed 2026-12-21, `sha-b885d88fa633`):** `revoked:synced` no longer
      written (the per-minute rewrite of the revoked keys stays); the first Redis call after a restart is retried.
-3. **chat-service, conversations:** create 1:1 / group, members, the user's chat list.
-4. **chat-service, send:** membership check, history write, fan-out to every device's inbox (one conditional
-   batch each, §5.1), ✓ after all inboxes.
-5. **chat-service, deliver + sync:** publish to the holders, `deliver` frames, "everything after my cursor",
+Decided 2026-12-22 (`ARCHITECTURE.md` §5.6): 1:1 only for now, small steps, each tested end to end over the
+socket plus Cassandra before the app uses it:
+3. **Prerequisites:** auth-service's internal endpoint answers `404 unknown_user` for an unknown user and writes
+   no key (§5.4); schema: `payload_ver` on `inbox_by_device` and `messages_by_conversation`, `first_bucket` on
+   `conversation_seq` (`manual/cassandra-schema.yaml`).
+4. **chat-service, create:** `create_conversation {user_id}` → `result {conv_id}`; the computed 1:1 id; refuses
+   `unknown_user`; repeatable without side effects.
+5. **chat-service, send:** membership check, history write, ✓ = `result {msg_id, seq}` once the history is
+   written; the gateway's frame limit raised to ~600 KiB.
+6. **chat-service, fan-out:** every device of every member (sender's included) gets an inbox row (one conditional
+   batch each, §5.1); from now on ✓ only after all inboxes.
+7. **chat-service, deliver + sync:** publish to the holders, `deliver` frames, "everything after my cursor",
    cumulative acks.
-6. **mobile-app:** the chat screens on top (SQLite store, cursor, acks, duplicate rule).
+8. **mobile-app:** existing conversations (created by the tests), send and receive (SQLite store, cursor, acks,
+   duplicate rule, outbox).
+9. **auth-service lookup + app create:** phone numbers → `user_id` (a list in, from day one; rate-limited:
+   batch size, unique numbers per user per day), then "new chat" in the app.
 Retry the first Cassandra connection (new pods are blocked for a few seconds).
 
 ### Open issues
-- **Protocol details:** the gateway's frames, close codes and channel messages are decided (step 2,
-  `ARCHITECTURE.md` §5.2–5.3, `chat-service/docs/GATEWAY.md`). Still open for steps 3–5: `send`, `ack`,
-  `deliver` and the sync frames.
-- **Chat's retry / circuit-breaker rules (steps 4–5)** for storing and delivering messages: the same approach
-  as the gateway's `RedisManager` (one generic manager per store, callers only report and decide).
-- **Step 4: a device-list fallback in memory?** chat could keep the last `devices:<user_id>` lists it read and
+- **Protocol details:** requests/replies, `create_conversation`, `send` and the `deliver` fields are decided
+  (`ARCHITECTURE.md` §5.6). Still to define in step 7: the sync and ack frames.
+- **Chat's retry / circuit-breaker rules (steps 4–7):** decided 2026-12-22: the same approach as the gateway's
+  `RedisManager` (one generic manager per store, callers only report and decide); Cassandra down → `unavailable`.
+- **Step 6: a device-list fallback in memory?** chat could keep the last `devices:<user_id>` lists it read and
   use them when Redis is down (today the plan is auth's endpoint). Risk: a stale list misses a new device,
   which then gets that message only from history.
 
 ---
 
 ## 8. Later (not scheduled yet)
+- **Left out of the first chat steps on purpose (2026-12-22), none needs a redesign:**
+  - Groups (random `conv_id`s, same tables and send path; membership management is new).
+  - A server chat-list request and restoring a new device from history (`user_conversations` is already written).
+  - Contact sync: the whole address book, new contacts, numbers typed in search, weekly re-checks of numbers
+    that weren't registered; results kept on the device.
+  - Profile by `user_id` (current name and phone): a socket request answered only for users who share a
+    conversation with the asker (chat checks, auth answers through an internal endpoint).
+  - Changed numbers: no event; the app sees that a stored number now maps to another `user_id` (or to none) and
+    asks the profile by id. A recycled number is a new account: never merge it with the old one.
+  - Recycled numbers in auth: after N days of inactivity a new SMS login creates a new account; later an
+    optional PIN.
+  - Read receipts: a `read {conv_id, upto_seq}` request, `last_read` per (conversation, user), pushed to the
+    other members (the `seq` in `deliver` makes it possible).
+  - Media over HTTPS (local JWT check + revoked lookup), referenced from the message payload.
 - **Left out of phase 9 on purpose (2026-12-10), none needs a redesign:**
   - ✓✓ delivery (from the devices' cumulative acks; the inbox rows already hold `msg_id` and
     `sender_device_id`) and read receipts; typing / online.
@@ -700,3 +724,4 @@ Retry the first Cassandra connection (new pods are blocked for a few seconds).
 | 2026-12-18 | Phase 9 step 2 built (chat-service PRs #3, #4): the gateway (`/ws`, JWKS check, `conn:` registry, holder channel, sign-outs, renewal/expiry, limits, metrics on 9100, traces per frame). All Redis access through one generic `RedisManager` (open after 3 failures, a broken pub/sub connection or a lost probe; outage mode = forward only tokens < 120 s old, ends when Redis is back + one `resync`). Each gateway pod keeps a local revoked list (checks, `close_device`, `SCAN` at startup and every 5 min), so revoked devices stay refused while Redis is down or after it lost its data; `revoked:synced` is no longer read (auth stops writing it next). `k8s/chat.yaml`: `SHARED_REDIS_URL`, OTLP endpoint, metrics port 9100 + scrape annotations, startup probe 150 s; old `REDIS_URL`/`INSTANCE*`/`NODE_NAME` removed. Planned: revocations pushed to every pod (stream) before scale; Redis Sentinel and sizing; E2E sign-out notes. (chat-service, chat-infra) |
 | 2026-12-20 | Phase 9 step 2 done: the gateway is live (chat-service `sha-9071a59547ba`). Verified on production: no `auth` frame → `auth_timeout`, close 4001; a bad token → `invalid_token`, close 4002; with a real token: `auth_ok`, `pong`, renewal → `auth_ok`, `send` → `unavailable` (the chat module is a stub), a second socket for the same device → `replaced` on the first; `/healthz` 200; metrics on port 9100 from both pods, Prometheus `up` = 1 for both; frame traces in Tempo (`service.name = chat-service`). Not tested yet: renewal with a newer token (the app will), the 4006 close code itself. Billing: A1 still €0 after 1,613 OCPU-h / 9,677 GB-h this month (past the 1,500 / 9,000 of free tenancies), so the 3,000 / 18,000 allowance of Pay As You Go accounts applies; other charges ~€0.18 (mostly Object Storage requests). Next: the auth-service follow-up, then step 3. (chat-infra) |
 | 2026-12-21 | Phase 9 step 2 follow-up done: auth-service `sha-b885d88fa633` no longer writes `revoked:synced` (gone from code, Redis and docs; the per-minute rewrite of `revoked:device:*` stays, the gateway's local revoked list relies on it) and retries the first Redis call after a dropped connection. Next: step 3, conversations (chat-service). (auth-service, chat-infra) |
+| 2026-12-22 | Chat module design (phase 9 steps 3–9, `ARCHITECTURE.md` §5.6): 1:1 only for now; every chat action over the socket (the gateway stays the only token check; generic request → `result`/`error` by `ref`, `unknown_type`); the 1:1 `conv_id` is computed from the sorted pair (UUIDv8, SHA-256, a fixed namespace); `create_conversation` refuses unknown users (auth `404 unknown_user`) and never resets the numbering; messages are `payload_ver` + an opaque payload (≤ 512 KiB; frames after `auth` → ~600 KiB); history bucket by server time, first bucket stored; fan-out includes the sending device; `deliver` carries the conversation `seq` (read receipts later). Steps: prerequisites, create, send, fan-out, deliver + sync, app, lookup by phone. Schema: `payload_ver`, `first_bucket`. Later list: groups, contact sync, profile by id, changed and recycled numbers, read receipts, media. (chat-infra) |
