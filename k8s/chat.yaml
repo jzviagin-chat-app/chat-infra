@@ -43,6 +43,27 @@ spec:
             - name: OTEL_EXPORTER_OTLP_ENDPOINT
               value: http://alloy.observability.svc:4317
             # JWKS_URL defaults to http://auth:8000/auth/.well-known/jwks.json
+            # Cassandra (keyspace chat). CASSANDRA_HOSTS defaults to cassandra.chat-db.svc.cluster.local,
+            # CASSANDRA_PORT to 9042, CASSANDRA_KEYSPACE to chat.
+            - name: CASSANDRA_USERNAME
+              valueFrom:
+                secretKeyRef:
+                  name: chat-db # sealed in chat-db-sealed.yaml
+                  key: CASSANDRA_USERNAME
+            - name: CASSANDRA_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: chat-db
+                  key: CASSANDRA_PASSWORD
+            # auth-service's internal API (user check, ARCHITECTURE §5.4). AUTH_INTERNAL_URL defaults to
+            # http://auth:8000. INTERNAL_API_TOKEN is required: the pod refuses to start without it.
+            - name: INTERNAL_API_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: internal-api # sealed in internal-api-sealed.yaml
+                  key: CHAT_SENDS
+            # CHAT_UNAVAILABLE_GRACE_SECONDS defaults to 10: chat (Cassandra) unavailable that long closes
+            # every socket with 1013 and refuses new ones until it is back (chat-service docs/GATEWAY.md R7.6).
           resources:
             requests:
               cpu: 250m
@@ -50,21 +71,29 @@ spec:
             limits:
               memory: 256Mi
           # Startup waits up to 60 s for Redis (NetworkPolicy delay), then reads every revoked:device:* key
-          # before it serves: up to ~2 min. Liveness/readiness start only after this succeeds.
+          # before it serves: up to ~2 min (Redis still unreachable then: the process exits and restarts).
+          # /livez answers once that is done and never depends on chat or Cassandra afterwards, so startup
+          # and liveness use it: a Cassandra or Redis outage later never restarts the pod.
+          # Liveness/readiness start only after the startup probe succeeds.
           startupProbe:
             httpGet:
-              path: /healthz
+              path: /livez
               port: 8000
             periodSeconds: 5
             failureThreshold: 30 # 150 s
+          # Readiness: /healthz is 503 while chat can't serve (Cassandra not connected yet, or down), so
+          # the Service sends new connections only to pods that can serve them.
           readinessProbe:
             httpGet:
               path: /healthz
               port: 8000
             periodSeconds: 5
+            # 3 misses in a row (15 s) before the pod leaves the Service: a 1 s blip must not
+            # take it out.
+            failureThreshold: 3
           livenessProbe:
             httpGet:
-              path: /healthz
+              path: /livez
               port: 8000
             periodSeconds: 10
 ---
