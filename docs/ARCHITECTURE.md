@@ -4,7 +4,7 @@ The current shape of the whole system: which services exist, what each owns, how
 and the conventions every repo follows. **Keep it true:** when a change alters anything here, update this file
 in the same task (and add a row to the change log in `PLAN.md`). Plans and phases live in `PLAN.md`.
 
-Last updated: 2026-12-22 (auth-service: `unknown_user` and the user check, phase 9 step 3; chat module design §5.6).
+Last updated: 2026-12-24 (chat-service: `create_conversation` live, Cassandra, `/livez`, phase 9 step 4).
 
 ---
 
@@ -14,7 +14,7 @@ Last updated: 2026-12-22 (auth-service: `unknown_user` and the user check, phase
 |---|---|---|
 | `chat-infra` | Terraform (Oracle Cloud), Kubernetes manifests (`k8s/`, deployed by Argo CD), hand-run jobs (`manual/`), **all system docs (`docs/`)**, the shared Claude Code workflow plugin (`plugins/chat-workflow/`) | live |
 | `auth-service` | Phone + SMS-code signup/login, devices, tokens. Python 3.14 / async FastAPI / Postgres | live: sign-up/login (`otp/request`, `otp/verify`, `register`), sessions (`token/refresh`, `logout`, `devices`), `jwks.json`; device lists for chat-service (`devices:<user_id>`, internal endpoint) and the sign-out push (phase 9 step 1); internal user check `GET /internal/users/{user_id}` (phase 9 step 3); traces and metrics |
-| `chat-service` | WebSocket messaging, same stack as auth-service | gateway live (phase 9 step 2): `/ws` with token check, registry and holder channel, sign-outs, renewal/expiry, limits, Redis outage mode, local revoked list; the chat module is a stub (`send` → `unavailable`); traces and metrics |
+| `chat-service` | WebSocket messaging, same stack as auth-service | gateway live (phase 9 step 2): `/ws` with token check, registry and holder channel, sign-outs, renewal/expiry, limits, Redis outage mode, local revoked list; chat module: `create_conversation` live (phase 9 step 4), `send` still answers `unavailable`; traces and metrics |
 | `mobile-app` | The phone app (Expo / React Native + TypeScript). The real app's foundation; first feature: login | login and session (phase 8 steps 2–3): SMS code sign-in and registration against auth-service, signed in across restarts with token refresh, the devices list (remove other devices), sign-out; a W3C traceparent on every auth-service call (phase 8 step 4); CI. Expo SDK 58, Expo Router, MobX + TanStack Query |
 
 `main` is protected everywhere: changes arrive only through pull requests, admins included.
@@ -87,14 +87,21 @@ stateful things on `ops` (databases) or `lb` (Redis)**. A free (unpaid) tenancy 
 ### chat-service (`/`, WebSocket `/ws`)
 - Owns: inboxes, chat lists, conversation members, message history. Keyspace `chat` on Cassandra
   (user `chat_app`). Uses Redis db 2 for the connection registry and the holder channels (§5.3).
-- Today: the gateway (`/ws`, §5.2) and `/healthz` (503 while the chat module is unhealthy); the chat module is
-  a stub. Requirements and schema (frames, close codes, envelope, Redis messages): `chat-service/docs/GATEWAY.md`.
-  The messaging design is in `PLAN.md` section 4.
+- Today: the gateway (`/ws`, §5.2) and, in the chat module, `create_conversation` (§5.6; `send` still answers
+  `unavailable`). Requirements and schema: `chat-service/docs/GATEWAY.md` (frames, close codes, envelope, Redis
+  messages) and `chat-service/docs/CHAT.md` (chat module). The messaging design is in `PLAN.md` section 4.
+- Health: `/livez` (startup and liveness probes) answers 200 once the app has started and never depends on Redis or
+  Cassandra afterwards, so an outage doesn't restart the pods. `/healthz` (readiness probe, 3 misses = 15 s) is 503
+  whenever chat is unavailable, so the Service sends new connections only to pods that can serve them.
 - Env (`k8s/chat.yaml`): `POD_NAME` (= the gateway id), `SHARED_REDIS_URL=redis://redis:6379/2` (required),
-  `OTEL_EXPORTER_OTLP_ENDPOINT`; `JWKS_URL` defaults to the in-cluster auth Service. Metrics on port 9100
+  `CASSANDRA_USERNAME` / `CASSANDRA_PASSWORD` (Secret `chat-db`), `INTERNAL_API_TOKEN` (required: Secret
+  `internal-api`, key `CHAT_SENDS`; sent to auth's internal API, §5.4), `OTEL_EXPORTER_OTLP_ENDPOINT`. Defaults
+  in the code: `CASSANDRA_HOSTS` / `CASSANDRA_PORT` / `CASSANDRA_KEYSPACE` (§4), `AUTH_INTERNAL_URL`
+  (`http://auth:8000`) and `JWKS_URL` (the in-cluster auth Service). Metrics on port 9100
   (`METRICS_PORT`), never on 8000 (the ingress routes `/` to 8000, so everything there is public).
 - Startup: waits up to 60 s for Redis (NetworkPolicy delay), then reads every `revoked:device:*` key (the local
   revoked list, §5.1) before it accepts sockets: up to ~2 min, so the startup probe allows 150 s.
+  Cassandra is connected in the background and retried until it works: it never blocks startup.
 
 ## 4. Data ownership — each service owns its stores; no service reads another's
 
@@ -168,6 +175,13 @@ close codes are in `chat-service/docs/GATEWAY.md` (protocol 1): server frames `a
 sync from the cursor), `error {error, message, ref}`; close codes 4001 auth timeout, 4002 invalid token,
 4003 token expired, 4004 signed out, 4005 upgrade required, 4006 replaced (the device connected again,
 here or on another pod), 4007 rate limited, 1009 frame too large, 1012 shutdown, 1013 try again.
+- **Gateway and chat module:** the gateway is treated as its own service: it talks to chat only through a
+  backend interface ("handle this frame", "are you available").
+- **Chat unavailable** (e.g. Cassandra down) for 10 s in a row → every socket is closed with 1013 and new ones are
+  refused until chat is back. Clients reconnect later with a jittered backoff.
+- **Error frames:** `{type, error, message[, ref][, trace_id]}`. `trace_id` (32 lowercase hex) is on errors about a
+  parsed frame (token errors, `unknown_type`, backend unavailable), not on refusals before parsing,
+  `auth_timeout` or closes from background loops. `message`: §5.5.
 - Connect to `wss://<host>/ws`, then send `{"type":"auth","token":"<access token>"}` within 5 s, or the
   server closes the socket. Tokens never go in the URL (URLs end up in logs).
 - A signed-out device gets `{"type":"signed_out"}` and the socket is closed (live, or when it reconnects).
@@ -260,10 +274,14 @@ copy (it never reads auth's database).
   fixed names, never a phone number, code or token. A success answer may carry such a field too (e.g. auth's
   `otp/request` 202 has `limit` when the next code waits for a full hour/day window rather than the cooldown).
   A `429` or `503` that knows the wait also sends `Retry-After`.
-- Health: `GET /healthz` (Kubernetes probes) and `GET /<prefix>/healthz` (through the ingress).
+- Socket `error` frames follow the same rule: they always have a `message`, a fixed text per cause, for debugging
+  only and never shown to users; apps branch only on `error`. With `ENVIRONMENT=dev` the exact cause follows after
+  `": "` (status codes and error type names only, never tokens, passwords or contents).
+- Health: `GET /healthz` (Kubernetes probes; chat-service uses it for readiness only and `/livez` for startup and
+  liveness, §3) and `GET /<prefix>/healthz` (through the ingress).
 - Phone numbers are always E.164 (`+972501234567`).
 
-### 5.6 Conversations and messages (planned; decided 2026-12-22, phase 9 steps 3–7)
+### 5.6 Conversations and messages (decided 2026-12-22; `create_conversation` live since phase 9 step 4, the rest planned: steps 5–7)
 1:1 only for now; groups later reuse the same tables and send path. Identity is always `user_id`, never a phone
 number (chat tables, frames, messages), so number changes and deleted accounts stay auth's concern.
 - **Every chat action goes over the socket.** The gateway is the only token / revocation check and routes each
@@ -273,15 +291,27 @@ number (chat tables, frames, messages), so number changes and deleted accounts s
   - A request with a `ref` and an unknown `type` → `error unknown_type` (other unknown frames stay ignored).
   - Later HTTP (media): a local JWT check plus `EXISTS revoked:device:<id>` per request.
 - **1:1 conversation id (permanent, never change):** UUIDv8 made from SHA-256 of the namespace
-  `0045266c-9a87-42c3-b43e-7fab865881c3` followed by `"<lower user_id>:<higher user_id>"` (the two ids sorted as UUIDs; the same id
+  `0045266c-9a87-42c3-b43e-7fab865881c3` (its 16 raw bytes, not the text) followed by `"<lower user_id>:<higher user_id>"` (the two ids sorted as UUIDs; the same id
   for a chat with yourself). The same two people always get the same `conv_id`: no pair table, no lookup, two
-  parallel creates write the same id. Groups (later): random ids. The id is not a secret: every action checks
+  parallel creates write the same id. Test vectors:
+  - `0193f0a2-7b3c-7d4e-8f50-6a7b8c9d0e1f` + `0193f0a2-1111-7222-9333-444455556666` (either order) →
+    `07c0b21b-5aeb-824d-b754-6b846faa45d7`;
+  - `0193f0a2-7b3c-7d4e-8f50-6a7b8c9d0e1f` with itself → `f2d973f0-dad7-8fb7-aef6-0c3929d7aa68`.
+
+  Groups (later): random ids. The id is not a secret: every action checks
   `conversation_members`.
-- **`create_conversation {"user_id":…}` → `result {"conv_id":…}`** (step 4). When the conversation is new,
-  chat checks the other user once with auth's `GET /internal/users/{user_id}` (§5.4): `404` → `unknown_user`;
-  `blocked` → decided in step 4. Writes `conversation_seq` with `IF NOT EXISTS` (`last_seq` 0, `first_bucket`
-  = the current month), then `conversation_members` and `user_conversations` for both users with the stored
-  creation time, so a repeated create changes nothing (above all, never resets the numbering).
+- **`create_conversation {"user_id":…}` → `result {"conv_id":…}`** (live, step 4; detail
+  `chat-service/docs/CHAT.md`):
+  - `user_id` must be a canonical lowercase 8-4-4-4-12 UUID, else `invalid_request` with `"field":"user_id"`.
+  - Members already there → `result` at once: no call to auth, no write.
+  - Otherwise chat checks the other user with auth's `GET /internal/users/{user_id}` (§5.4). `404`, `blocked` and
+    any other non-active status (e.g. a future `deleted`) → `unknown_user`: the caller learns nothing more. A chat
+    with yourself skips the check.
+  - Writes `conversation_seq` with `IF NOT EXISTS` (`last_seq` 0, `first_bucket` = the current month), so a repeat
+    never resets the numbering; then `conversation_members` and `user_conversations` for both users, `joined_at` =
+    now. Only a repeat after a partial failure rewrites those rows (`joined_at` refreshes: accepted by the owner).
+  - `unavailable`: the message says `user check failed` (auth) or `storage unavailable` (Cassandra). Every chat
+    error carries the request's `trace_id`.
 - **Message:** `msg_id` (UUIDv7, made by the app), `created_at` (the app's clock, accepted within ±24 h),
   `payload_ver` (int) and `payload` (opaque: the server never reads it; content type, text and media references
   are inside; E2E ciphertext later). Server-made messages later get their own `payload_ver`. Limits: the app
@@ -331,7 +361,7 @@ number (chat tables, frames, messages), so number changes and deleted accounts s
 | `auth-sms` | default | `SMS_API_KEY` (Global SMS API key) | auth-service: sending SMS codes (env `GLOBALSMS_API_KEY`) |
 | `auth-jwt` | default | `JWT_PRIVATE_KEY` (Ed25519, PEM PKCS#8) (+ `JWT_PREVIOUS_PUBLIC_KEY` during rotation) | auth-service: signs access tokens |
 | `internal-api` | default | `AUTH_ACCEPTS` (JSON list of accepted passwords, normally one), `CHAT_SENDS` (the one chat-service sends) | auth-service accepts, chat-service sends: the internal endpoint (§5.4) |
-| `chat-db` | default | `CASSANDRA_USERNAME`, `CASSANDRA_PASSWORD` | chat-service (phase 9) |
+| `chat-db` | default | `CASSANDRA_USERNAME`, `CASSANDRA_PASSWORD` | chat-service |
 | `postgres-credentials` | database | `POSTGRES_PASSWORD`, `AUTH_DB_PASSWORD` | Postgres, backup job |
 | `cassandra-credentials` | chat-db | `ADMIN_PASSWORD`, `CHAT_APP_PASSWORD` | Cassandra setup/backup |
 | `db-backups-s3` | database, chat-db | rclone S3 key for `chat-backups` | backup jobs |
@@ -359,3 +389,4 @@ from their Mac. Hand-run jobs (setup, schema, restore drills) live in `manual/` 
 | Sealing secrets | `docs/SECRETS.md` |
 | auth-service internals | `auth-service/README.md` |
 | The gateway: frames, close codes, Redis messages, outage mode | `chat-service/docs/GATEWAY.md` |
+| The chat module: conversations, Cassandra connection, errors | `chat-service/docs/CHAT.md` |
