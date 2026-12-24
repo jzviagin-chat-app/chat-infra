@@ -215,7 +215,8 @@ sender ──ws──► gateway (holds the sender's socket)
 recipient device: persist → cumulative ack (✓✓: how it reaches the sender is open, §7)
 ```
 - **✓ means stored, not delivered.** Retry on another chat instance with the same `msg_id`. chat-service
-  down: the gateway keeps the sockets open and answers "unavailable"; the app keeps unsent messages in its
+  down: the gateway answers "unavailable", and after 10 s in a row closes the sockets with 1013
+  (`ARCHITECTURE.md` §5.2); the app keeps unsent messages in its
   outbox and resends later. No message bus (Kafka) needed for this.
 - **Not connected:** the inbox keeps the message (30 days); on connect the device asks "everything after my
   cursor" and chat-service answers from the inbox. No egress chat instance any more.
@@ -446,7 +447,7 @@ Full detail: `auth-service/README.md`. Decided on 2026-10-12/13:
 | 6 | Cassandra for chat | ✅ done (restore drill passed) |
 | **7** | **Production auth-service** | 🔨 in progress: steps 1–7 and 9 ✅; step 8 ✅ (= phase 8, mobile app), step 10 (QR linking) later |
 | **8** | **Mobile app foundation** (first feature: login) | ✅ steps 1–4 (design, skeleton, CI, login, session, end-to-end trace) |
-| 9 | Real chat-service messaging | 🔨 steps 1–3 ✅; next: step 4 (create a conversation) |
+| 9 | Real chat-service messaging | 🔨 steps 1–4 ✅; next: step 5 (send), after the conversation membership open issue below |
 | 10+ | Later items (section 8) | ⏳ |
 
 ### Phase 5: Postgres for auth + backups ✅
@@ -568,8 +569,10 @@ socket plus Cassandra before the app uses it:
    `GET /internal/users/{user_id}` → `active` / `blocked` / `404` (auth-service #20, `sha-42895e99a46b`); schema
    (applied and checked 2026-12-22): `payload_ver` on `inbox_by_device` and `messages_by_conversation`, `first_bucket` on
    `conversation_seq` (`manual/cassandra-schema.yaml`).
-4. **chat-service, create:** `create_conversation {user_id}` → `result {conv_id}`; the computed 1:1 id; refuses
-   `unknown_user` (auth's user check); decide what it does for a `blocked` user; repeatable without side effects.
+4. ✅ **chat-service, create** (deployed 2026-12-24, `sha-a6a3ff1170d7`, chat-service #5): `create_conversation
+   {user_id}` → `result {conv_id}`; the computed 1:1 id; unknown, blocked and any other non-active user →
+   `unknown_user`; a repeat writes nothing. Verified on production
+   with two real users.
 5. **chat-service, send:** membership check, history write, ✓ = `result {msg_id, seq}` once the history is
    written; the gateway's frame limit raised to ~600 KiB.
 6. **chat-service, fan-out:** every device of every member (sender's included) gets an inbox row (one conditional
@@ -577,7 +580,7 @@ socket plus Cassandra before the app uses it:
 7. **chat-service, deliver + sync:** publish to the holders, `deliver` frames, "everything after my cursor",
    cumulative acks.
 8. **mobile-app:** existing conversations (created by the tests), send and receive (SQLite store, cursor, acks,
-   duplicate rule, outbox).
+   duplicate rule, outbox). On close 1013 or an HTTP 503 on connect: reconnect later with a jittered backoff.
 9. **auth-service lookup + app create:** phone numbers → `user_id` (a list in, from day one; rate-limited:
    batch size, unique numbers per user per day), then "new chat" in the app.
 Retry the first Cassandra connection (new pods are blocked for a few seconds).
@@ -587,6 +590,11 @@ Retry the first Cassandra connection (new pods are blocked for a few seconds).
   (`ARCHITECTURE.md` §5.6). Still to define in step 7: the sync and ack frames.
 - **Chat's retry / circuit-breaker rules (steps 4–7):** decided 2026-12-22: the same approach as the gateway's
   `RedisManager` (one generic manager per store, callers only report and decide); Cassandra down → `unavailable`.
+- **Rethink conversation membership (owner, 2026-12-24):** the owner considers the current model
+  (`conversation_members` + `user_conversations` for every conversation, 1:1 included) wrong: a 1:1 should be
+  defined by the conversation itself (the pair on its row), and group / channel membership should belong to the
+  group. `user_conversations` stays needed for history / sync on a new device. Kept for the step 4 release;
+  redesign before groups, preferably before step 5 builds on it.
 - **Step 6: a device-list fallback in memory?** chat could keep the last `devices:<user_id>` lists it read and
   use them when Redis is down (today the plan is auth's endpoint). Risk: a stale list misses a new device,
   which then gets that message only from history.
@@ -631,8 +639,14 @@ Retry the first Cassandra connection (new pods are blocked for a few seconds).
   last id (push and catch-up in one; at start it reads the last 17 min). Alternative: a pub/sub channel plus an
   auth catch-up endpoint `GET /internal/revoked?since=…`. The pod holding a device then closes it itself, so
   `close_device` and auth's `conn:` lookup can go. Rollout: auth first (additive), gateway e2e against auth's
-  branch locally, deploy auth then the gateway. `k8s/chat.yaml` gets the `internal-api` Secret (`CHAT_SENDS`) if
-  the endpoint is used (step 4 needs it anyway).
+  branch locally, deploy auth then the gateway. `k8s/chat.yaml` already has the `internal-api`
+  password (`CHAT_SENDS`, since step 4) if the endpoint is used.
+- **Gateway ↔ chat after the split (decided 2026-12-23):** every request from a socket goes as an internal call
+  through a load balancer that picks a ready chat pod per call, so "only ready pods" lives in one place; the gateway
+  handles only "no chat pod answered" (= chat unavailable). To decide then: a Kubernetes Service (balances per
+  connection: kept-alive / HTTP/2 connections stay pinned to a pod that is no longer ready) or an internal HAProxy
+  balancing per call (preferred).
+- **Bound the gateway's Redis connection pool (at scale):** a mass close releases one `conn:` key per socket at once.
 - **Redis availability and size (2026-12-16/18):** Redis redundancy (Sentinel: primary + replica + sentinels;
   the lb VM is the bigger single point of failure); size Redis `maxmemory` to the user and device count so
   `allkeys-lru` never evicts revoked keys.
@@ -734,3 +748,4 @@ Retry the first Cassandra connection (new pods are blocked for a few seconds).
 | 2026-12-21 | Phase 9 step 2 follow-up done: auth-service `sha-b885d88fa633` no longer writes `revoked:synced` (gone from code, Redis and docs; the per-minute rewrite of `revoked:device:*` stays, the gateway's local revoked list relies on it) and retries the first Redis call after a dropped connection. Next: step 3, conversations (chat-service). (auth-service, chat-infra) |
 | 2026-12-22 | Chat module design (phase 9 steps 3–9, `ARCHITECTURE.md` §5.6): 1:1 only for now; every chat action over the socket (the gateway stays the only token check; generic request → `result`/`error` by `ref`, `unknown_type`); the 1:1 `conv_id` is computed from the sorted pair (UUIDv8, SHA-256, a fixed namespace); `create_conversation` refuses unknown users (auth `404 unknown_user`) and never resets the numbering; messages are `payload_ver` + an opaque payload (≤ 512 KiB; frames after `auth` → ~600 KiB); history bucket by server time, first bucket stored; fan-out includes the sending device; `deliver` carries the conversation `seq` (read receipts later). Steps: prerequisites, create, send, fan-out, deliver + sync, app, lookup by phone. Schema: `payload_ver`, `first_bucket`. Later list: groups, contact sync, profile by id, changed and recycled numbers, read receipts, media. (chat-infra) |
 | 2026-12-22 | Phase 9 step 3 done. auth-service #19 (`sha-43ace3f173b9`): the devices endpoint answers `404 unknown_user` for an unknown user, writes no key and deletes a stale one; every write path checks the user exists under its lock. auth-service #20 (`sha-42895e99a46b`): new `GET /internal/users/{user_id}` → `200 {user_id, status: active|blocked}` / `404 unknown_user`, Postgres only; one per-pod 50/s limit shared by all `/internal/*`. Schema: `payload_ver` and `first_bucket` applied and checked. Later list: device lists kept inside chat-service. Next: step 4, `create_conversation`. (auth-service, chat-infra) |
+| 2026-12-24 | Phase 9 step 4 done: `create_conversation` live (chat-service #5, `sha-a6a3ff1170d7`), the first chat feature on Cassandra and the first to call auth's internal API. `k8s/chat.yaml`: Cassandra login (Secret `chat-db`), `INTERNAL_API_TOKEN` (Secret `internal-api`), `/livez` for startup and liveness, `/healthz` for readiness only (3 misses). Chat unavailable for 10 s → sockets closed with 1013. Verified on production: both pods ready, no restarts, 82 MiB each (limit 256); auth accepts chat's password; over the socket with real tokens: a chat between two users (a repeat gives the same id) and one with yourself (rows checked in Cassandra), `unknown_user`, `invalid_request`. New open issue: rethink conversation membership, preferably before step 5. (chat-service, chat-infra) |
