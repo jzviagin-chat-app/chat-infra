@@ -172,7 +172,7 @@ The socket is held by the **gateway**, a separate module of chat-service for now
 `PLAN.md` §4.1). The protocol below doesn't change when it is split out. The full frame list, error codes and
 close codes are in `chat-service/docs/GATEWAY.md` (protocol 1): server frames `auth_ok {exp}`, `pong`,
 `auth_required`, `signed_out`, `upgrade_required {min_protocol}`, `resync` (live pushes may have been missed:
-sync from the cursor), `error {error, message, ref}`; close codes 4001 auth timeout, 4002 invalid token,
+sync from the cursor), `error` (fields below); close codes 4001 auth timeout, 4002 invalid token,
 4003 token expired, 4004 signed out, 4005 upgrade required, 4006 replaced (the device connected again,
 here or on another pod), 4007 rate limited, 1009 frame too large, 1012 shutdown, 1013 try again.
 - **Gateway and chat module:** the gateway is treated as its own service: it talks to chat only through a

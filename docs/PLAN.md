@@ -215,7 +215,8 @@ sender ──ws──► gateway (holds the sender's socket)
 recipient device: persist → cumulative ack (✓✓: how it reaches the sender is open, §7)
 ```
 - **✓ means stored, not delivered.** Retry on another chat instance with the same `msg_id`. chat-service
-  down: the gateway keeps the sockets open and answers "unavailable"; the app keeps unsent messages in its
+  down: the gateway answers "unavailable", and after 10 s in a row closes the sockets with 1013
+  (`ARCHITECTURE.md` §5.2); the app keeps unsent messages in its
   outbox and resends later. No message bus (Kafka) needed for this.
 - **Not connected:** the inbox keeps the message (30 days); on connect the device asks "everything after my
   cursor" and chat-service answers from the inbox. No egress chat instance any more.
@@ -446,7 +447,7 @@ Full detail: `auth-service/README.md`. Decided on 2026-10-12/13:
 | 6 | Cassandra for chat | ✅ done (restore drill passed) |
 | **7** | **Production auth-service** | 🔨 in progress: steps 1–7 and 9 ✅; step 8 ✅ (= phase 8, mobile app), step 10 (QR linking) later |
 | **8** | **Mobile app foundation** (first feature: login) | ✅ steps 1–4 (design, skeleton, CI, login, session, end-to-end trace) |
-| 9 | Real chat-service messaging | 🔨 steps 1–3 ✅; next: step 4 (create a conversation) |
+| 9 | Real chat-service messaging | 🔨 steps 1–4 ✅; next: step 5 (send), after the conversation membership open issue below |
 | 10+ | Later items (section 8) | ⏳ |
 
 ### Phase 5: Postgres for auth + backups ✅
@@ -638,8 +639,8 @@ Retry the first Cassandra connection (new pods are blocked for a few seconds).
   last id (push and catch-up in one; at start it reads the last 17 min). Alternative: a pub/sub channel plus an
   auth catch-up endpoint `GET /internal/revoked?since=…`. The pod holding a device then closes it itself, so
   `close_device` and auth's `conn:` lookup can go. Rollout: auth first (additive), gateway e2e against auth's
-  branch locally, deploy auth then the gateway. `k8s/chat.yaml` gets the `internal-api` Secret (`CHAT_SENDS`) if
-  the endpoint is used (step 4 needs it anyway).
+  branch locally, deploy auth then the gateway. `k8s/chat.yaml` already has the `internal-api`
+  password (`CHAT_SENDS`, since step 4) if the endpoint is used.
 - **Gateway ↔ chat after the split (decided 2026-12-23):** every request from a socket goes as an internal call
   through a load balancer that picks a ready chat pod per call, so "only ready pods" lives in one place; the gateway
   handles only "no chat pod answered" (= chat unavailable). To decide then: a Kubernetes Service (balances per
