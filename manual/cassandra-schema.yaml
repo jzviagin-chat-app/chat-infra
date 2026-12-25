@@ -97,6 +97,28 @@ data:
     ALTER TABLE chat.inbox_by_device ADD IF NOT EXISTS payload_ver int;
     ALTER TABLE chat.messages_by_conversation ADD IF NOT EXISTS payload_ver int;
     ALTER TABLE chat.conversation_seq ADD IF NOT EXISTS first_bucket int;
+
+    -- 2026-12-25 (server time instead of message numbers, docs/PLAN.md 5.1): the history is ordered by order_id, a
+    -- UUIDv7 made by chat-service when it receives the message, so there is no counter per conversation.
+    CREATE TABLE IF NOT EXISTS chat.message_history (
+      conv_id          uuid,
+      month_bucket     int,        -- e.g. 202612, the month of order_id (UTC)
+      order_id         uuid,       -- UUIDv7, server time
+      msg_id           uuid,       -- made by the app
+      sender_user_id   uuid,
+      sender_device_id uuid,
+      payload_ver      int,
+      payload          blob,
+      created_at       timestamp,  -- the app's clock, for display only
+      PRIMARY KEY ((conv_id, month_bucket), order_id)
+    ) WITH CLUSTERING ORDER BY (order_id DESC);
+    CREATE TABLE IF NOT EXISTS chat.conversations (
+      conv_id      uuid PRIMARY KEY,
+      first_bucket int             -- first history month: reading back stops here
+    );
+    ALTER TABLE chat.inbox_by_device ADD IF NOT EXISTS order_id uuid;  -- same value as in message_history
+    DROP TABLE IF EXISTS chat.messages_by_conversation;  -- never had a writer
+    -- conversation_seq is dropped once no running chat-service version writes to it.
 ---
 apiVersion: v1
 kind: Pod

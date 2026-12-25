@@ -156,7 +156,7 @@ flowchart LR
     end
     auth["auth-service pods"]
     redis[("Redis db 2<br/>conn:&lt;device&gt; → holder<br/>holder channels · revoked:device:*")]
-    cass[("Cassandra<br/>inbox_by_device · messages_by_conversation")]
+    cass[("Cassandra<br/>inbox_by_device · message_history")]
     pg[("Postgres<br/>users · devices · tokens")]
   end
 
@@ -197,11 +197,11 @@ Every **device** has an inbox: an append-only list of messages it hasn't confirm
   and every inbox. Each app drops a `msg_id` (client-generated UUID) it already has **in that conversation**, live
   and when reading history, and still advances its cursor over the dropped row. The app also stamps `created_at`
   once at creation (sent with every resend; the server accepts it within ±24 h of its own time, else uses its
-  own); the display order is the server's `seq`.
+  own); the display order is the server's `order_id`.
 - Reconnect = "give me everything after my cursor".
 - **The cursor never skips a missing number.** Messages can reach a device out of order (several chat
   instances deliver to it); on a gap the device asks for "everything after my cursor". The display order
-  is the conversation `seq`, not the arrival order. (Holes can't exist: §5.1.)
+  is the `order_id` (server time, §5.1), not the arrival order. (Holes can't exist: §5.1.)
 
 ### 4.3 Send flow (revised 2026-11-20)
 ```
@@ -258,7 +258,7 @@ Each service owns its own database. No service reads another service's DB.
 
 ### 5.1 Chat data model
 The final tables are in `manual/cassandra-schema.yaml` and described in `docs/CASSANDRA.md`. On top of the
-sketch below they add `conversation_seq` (number counter) and the inbox's static `last_seq` + `inbox_id` (below).
+sketch below they add `conversations` (`first_bucket`) and the inbox's `order_id` and static `last_seq` + `inbox_id` (below).
 Device lists come from auth-service (`ARCHITECTURE.md` §5.4); `device_inbox_seq` and `devices_by_user` were
 dropped on 2026-12-10.
 ```sql
@@ -289,16 +289,17 @@ CREATE TABLE conversation_members (
 );
 
 -- Server-side history, bucketed by month so no partition grows forever
-CREATE TABLE messages_by_conversation (
+CREATE TABLE message_history (
   conv_id uuid, month_bucket int,  -- e.g. 202610
-  seq bigint, msg_id uuid, sender_id uuid, payload blob, created_at timestamp,
-  PRIMARY KEY ((conv_id, month_bucket), seq)
-) WITH CLUSTERING ORDER BY (seq DESC);
+  order_id uuid,                   -- UUIDv7, server time
+  msg_id uuid, sender_id uuid, payload blob, created_at timestamp,
+  PRIMARY KEY ((conv_id, month_bucket), order_id)
+) WITH CLUSTERING ORDER BY (order_id DESC);
 ```
 Rules:
 - **All writes are idempotent.** Retrying with the same key overwrites with the same value.
 - The ack cursor lives on the device. Inbox rows simply expire; nothing deletes them one by one.
-- **Numbers come from lightweight transactions (LWT)** (decided in phase 6): "set from N to N+1 only if it
+- **Inbox numbers come from lightweight transactions (LWT)** (decided in phase 6): "set from N to N+1 only if it
   is still N, else retry". Benchmark on this cluster (counter row): 287 numbers/s with 20 writers on 20 devices
   (median 66 ms); 43/s with 20 writers on one device; 0 duplicates, 0 gaps.
 - **Inbox numbers are taken in the same atomic write as the inbox row (decided 2026-11-20).** Bug found in
@@ -349,8 +350,11 @@ Rules:
       (`expired_sstable_check_frequency_seconds`), fine with a 30-day TTL.
   - Known costs: one LWT per recipient device (a slow ✓ for big groups), contention on one busy device,
     timeouts with an unknown result (a retry must find out whether the row exists: `msg_id` dedup, §7).
-  - Conversation numbers (`conversation_seq`) keep the counter row: they only order the display, and a gap
-    there is harmless.
+- **A conversation has no numbers: it is ordered by server time (decided 2026-12-25).** `order_id` = a UUIDv7 made
+  by chat-service when it receives the message. Why: a counter costs one more LWT per message and limits a busy
+  group (43/s with 20 writers on one counter); all it adds is a strict order between messages milliseconds apart.
+  A plain timestamp isn't enough: two messages in the same millisecond would overwrite each other. Unread
+  counts are the app's job. The per-device inbox numbers stay: they tell a device that it missed something.
 - Optional later: archive old history months to object storage.
 - Under E2E the server stores only ciphertext. Restoring history on a new device needs a key-backup
   design (later).
@@ -447,7 +451,7 @@ Full detail: `auth-service/README.md`. Decided on 2026-10-12/13:
 | 6 | Cassandra for chat | ✅ done (restore drill passed) |
 | **7** | **Production auth-service** | 🔨 in progress: steps 1–7 and 9 ✅; step 8 ✅ (= phase 8, mobile app), step 10 (QR linking) later |
 | **8** | **Mobile app foundation** (first feature: login) | ✅ steps 1–4 (design, skeleton, CI, login, session, end-to-end trace) |
-| 9 | Real chat-service messaging | 🔨 steps 1–4 ✅; next: step 5 (send), after the conversation membership open issue below |
+| 9 | Real chat-service messaging | 🔨 steps 1–4 ✅; next: step 5 (send) |
 | 10+ | Later items (section 8) | ⏳ |
 
 ### Phase 5: Postgres for auth + backups ✅
@@ -573,10 +577,15 @@ socket plus Cassandra before the app uses it:
    {user_id}` → `result {conv_id}`; the computed 1:1 id; unknown, blocked and any other non-active user →
    `unknown_user`; a repeat writes nothing. Verified on production
    with two real users.
-5. **chat-service, send:** membership check, history write, ✓ = `result {msg_id, seq}` once the history is
-   written; the gateway's frame limit raised to ~600 KiB.
+   - **Before step 5:** `create_conversation` writes `conversations` (`conv_id`, `first_bucket`) instead of
+     `conversation_seq`, which is then dropped.
+5. **chat-service, send:** membership check, history write, ✓ = `result {msg_id, order_id}` once the history is
+   written; the gateway's frame limit raised to ~600 KiB. Decided 2026-12-25: only one function in chat-service
+   reads `conversation_members` ("who is in this conversation?"), so the membership debt (Open issues) stays cheap
+   to change; `send` doesn't check whether the other user is blocked or deleted: stored and ✓ as usual.
 6. **chat-service, fan-out:** every device of every member (sender's included) gets an inbox row (one conditional
    batch each, §5.1); from now on ✓ only after all inboxes.
+   A recipient auth doesn't know (`unknown_user`, a deleted account) = no devices, never a failed send.
 7. **chat-service, deliver + sync:** publish to the holders, `deliver` frames, "everything after my cursor",
    cumulative acks.
 8. **mobile-app:** existing conversations (created by the tests), send and receive (SQLite store, cursor, acks,
@@ -590,11 +599,11 @@ Retry the first Cassandra connection (new pods are blocked for a few seconds).
   (`ARCHITECTURE.md` §5.6). Still to define in step 7: the sync and ack frames.
 - **Chat's retry / circuit-breaker rules (steps 4–7):** decided 2026-12-22: the same approach as the gateway's
   `RedisManager` (one generic manager per store, callers only report and decide); Cassandra down → `unavailable`.
-- **Rethink conversation membership (owner, 2026-12-24):** the owner considers the current model
-  (`conversation_members` + `user_conversations` for every conversation, 1:1 included) wrong: a 1:1 should be
-  defined by the conversation itself (the pair on its row), and group / channel membership should belong to the
-  group. `user_conversations` stays needed for history / sync on a new device. Kept for the step 4 release;
-  redesign before groups, preferably before step 5 builds on it.
+- **Conversation membership: accepted debt (owner, 2026-12-25).** `conversation_members` lists the users of every
+  conversation, 1:1 included; the owner would rather have a 1:1 defined by the conversation itself (the pair on its
+  row, e.g. two user columns in `conversations`) and member lists only for groups. Kept, because it can
+  be changed later (`conv_id`s, stored messages and the apps' frames don't change; the pairs are copied from
+  `conversation_members`) and it doesn't block groups (they need a member list anyway).
 - **Step 6: a device-list fallback in memory?** chat could keep the last `devices:<user_id>` lists it read and
   use them when Redis is down (today the plan is auth's endpoint). Risk: a stale list misses a new device,
   which then gets that message only from history.
@@ -607,14 +616,24 @@ Retry the first Cassandra connection (new pods are blocked for a few seconds).
   - A server chat-list request and restoring a new device from history (`user_conversations` is already written).
   - Contact sync: the whole address book, new contacts, numbers typed in search, weekly re-checks of numbers
     that weren't registered; results kept on the device.
-  - Profile by `user_id` (current name and phone): a socket request answered only for users who share a
-    conversation with the asker (chat checks, auth answers through an internal endpoint).
-  - Changed numbers: no event; the app sees that a stored number now maps to another `user_id` (or to none) and
-    asks the profile by id. A recycled number is a new account: never merge it with the old one.
+  - Profile by `user_id` (current name, phone and status): a socket request answered only for users who share a
+    conversation with the asker (chat checks, auth answers through an internal endpoint). The app asks when a chat is
+    opened and when it returns to the foreground, and keeps the last answer. A deleted user (also auth's
+    `unknown_user`, since users are hard-deleted) → "This user is no longer active"; a blocked account is not
+    revealed.
+  - **Change number (decided 2026-12-25; not built in auth yet):** the app asks, auth verifies the new number by SMS
+    and saves it on the **same** `user_id`, so the chats and their history simply continue. Auth then tells
+    chat-service (the event is saved with the change and retried until confirmed), and chat-service adds a
+    server-made "number changed" message to each of the user's conversations, fanned out like any other message: it
+    is in the history, also for new devices, and no app can fake it. In the background and throttled; progress is
+    saved, and a retry reuses the same `msg_id` (apps drop duplicates). Cost: one message per conversation. To
+    decide then: whether the user chooses who is told (WhatsApp does).
+  - Signing up with a new number instead = a new user and a new chat. A recycled number is a new account: never
+    merge it with the old one.
   - Recycled numbers in auth: after N days of inactivity a new SMS login creates a new account; later an
     optional PIN.
-  - Read receipts: a `read {conv_id, upto_seq}` request, `last_read` per (conversation, user), pushed to the
-    other members (the `seq` in `deliver` makes it possible).
+  - Read receipts: a `read {conv_id, upto_order_id}` request, `last_read` per (conversation, user), pushed to the
+    other members (the `order_id` in `deliver` makes it possible).
   - Media over HTTPS (local JWT check + revoked lookup), referenced from the message payload.
 - **Device lists kept inside chat-service** (owner's wish, 2026-12-22, not scheduled): auth pushes every change of
   a user's device list (login, logout, device removed, new primary, refresh-token reuse) to chat-service; chat keeps
@@ -749,3 +768,5 @@ Retry the first Cassandra connection (new pods are blocked for a few seconds).
 | 2026-12-22 | Chat module design (phase 9 steps 3–9, `ARCHITECTURE.md` §5.6): 1:1 only for now; every chat action over the socket (the gateway stays the only token check; generic request → `result`/`error` by `ref`, `unknown_type`); the 1:1 `conv_id` is computed from the sorted pair (UUIDv8, SHA-256, a fixed namespace); `create_conversation` refuses unknown users (auth `404 unknown_user`) and never resets the numbering; messages are `payload_ver` + an opaque payload (≤ 512 KiB; frames after `auth` → ~600 KiB); history bucket by server time, first bucket stored; fan-out includes the sending device; `deliver` carries the conversation `seq` (read receipts later). Steps: prerequisites, create, send, fan-out, deliver + sync, app, lookup by phone. Schema: `payload_ver`, `first_bucket`. Later list: groups, contact sync, profile by id, changed and recycled numbers, read receipts, media. (chat-infra) |
 | 2026-12-22 | Phase 9 step 3 done. auth-service #19 (`sha-43ace3f173b9`): the devices endpoint answers `404 unknown_user` for an unknown user, writes no key and deletes a stale one; every write path checks the user exists under its lock. auth-service #20 (`sha-42895e99a46b`): new `GET /internal/users/{user_id}` → `200 {user_id, status: active|blocked}` / `404 unknown_user`, Postgres only; one per-pod 50/s limit shared by all `/internal/*`. Schema: `payload_ver` and `first_bucket` applied and checked. Later list: device lists kept inside chat-service. Next: step 4, `create_conversation`. (auth-service, chat-infra) |
 | 2026-12-24 | Phase 9 step 4 done: `create_conversation` live (chat-service #5, `sha-a6a3ff1170d7`), the first chat feature on Cassandra and the first to call auth's internal API. `k8s/chat.yaml`: Cassandra login (Secret `chat-db`), `INTERNAL_API_TOKEN` (Secret `internal-api`), `/livez` for startup and liveness, `/healthz` for readiness only (3 misses). Chat unavailable for 10 s → sockets closed with 1013. Verified on production: both pods ready, no restarts, 82 MiB each (limit 256); auth accepts chat's password; over the socket with real tokens: a chat between two users (a repeat gives the same id) and one with yourself (rows checked in Cassandra), `unknown_user`, `invalid_request`. New open issue: rethink conversation membership, preferably before step 5. (chat-service, chat-infra) |
+| 2026-12-25 | Decisions before phase 9 step 5: conversation membership stays as it is (accepted debt: changeable later, no obstacle for groups; one function in chat-service reads `conversation_members`). `send` doesn't check blocked or deleted recipients; an unknown recipient counts as "no devices". Later: the app asks for a profile when a chat is opened ("This user is no longer active"); a changed number stays on the same user and chat-service adds a server-made "number changed" message to each of their chats. (chat-infra) |
+| 2026-12-25 | Messages in a conversation are ordered by server time (`order_id`, a UUIDv7 made by chat-service) instead of a counter: no conditional write per message and no per-group speed limit; messages milliseconds apart may swap. Schema: new `message_history` and `conversations`, `order_id` on `inbox_by_device`; `messages_by_conversation` dropped (never used); `conversation_seq` goes once `create_conversation` writes `conversations`. Contract: `send` answers and `deliver` carries `order_id` instead of `seq`. (chat-infra) |

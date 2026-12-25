@@ -4,7 +4,7 @@ The current shape of the whole system: which services exist, what each owns, how
 and the conventions every repo follows. **Keep it true:** when a change alters anything here, update this file
 in the same task (and add a row to the change log in `PLAN.md`). Plans and phases live in `PLAN.md`.
 
-Last updated: 2026-12-24 (chat-service: `create_conversation` live, Cassandra, `/livez`, phase 9 step 4).
+Last updated: 2026-12-25 (messages ordered by server time, `send` to a blocked or deleted recipient, §5.6).
 
 ---
 
@@ -108,7 +108,7 @@ stateful things on `ops` (databases) or `lb` (Redis)**. A free (unpaid) tenancy 
 | Store | Address in the cluster | Owner | Contents |
 |---|---|---|---|
 | Postgres 17 | `postgres.database.svc.cluster.local:5432`, db `auth` | auth-service | live: `users`, `devices` (+ `role` `primary`/`linked`, one active primary per user by a partial unique index: migration 0004), `otp_challenges` (+ registration-token columns: 0003), `sms_daily_usage` (0002), `refresh_tokens` (migration 0005), `device_cache_dirty` (users whose device-list cache must be rewritten, §5.4; migration 0006); later `device_links` |
-| Cassandra 5.0.9 | `cassandra.chat-db.svc.cluster.local:9042`, keyspace `chat` | chat-service | `inbox_by_device`, `messages_by_conversation`, `conversation_seq`, `user_conversations`, `conversation_members` |
+| Cassandra 5.0.9 | `cassandra.chat-db.svc.cluster.local:9042`, keyspace `chat` | chat-service | `inbox_by_device`, `message_history`, `conversations`, `user_conversations`, `conversation_members`; `conversation_seq` until chat-service stops writing it |
 | Redis 7.4 | `redis://redis:6379` (namespace default): db `0` chat, `1` auth, `2` shared between services | auth-service (db 1), shared (db 2: auth-service and chat-service); db 0 unused since the gateway | only rebuildable state: auth's per-phone / per-IP rate-limit counters (keys `auth:rl:…`); db 2: revoked devices (`revoked:device:<id>`), device lists (`devices:<user_id>`, §5.4), registry and holder channels (§5.3) |
 | Object storage | `https://axmmbljjebqv.compat.objectstorage.il-jerusalem-1.oraclecloud.com` | infra | `chat-logs` (Loki), `chat-traces` (Tempo), `chat-backups` (`postgres/`, `cassandra/`); later media |
 
@@ -307,8 +307,8 @@ number (chat tables, frames, messages), so number changes and deleted accounts s
   - Otherwise chat checks the other user with auth's `GET /internal/users/{user_id}` (§5.4). `404`, `blocked` and
     any other non-active status (e.g. a future `deleted`) → `unknown_user`: the caller learns nothing more. A chat
     with yourself skips the check.
-  - Writes `conversation_seq` with `IF NOT EXISTS` (`last_seq` 0, `first_bucket` = the current month), so a repeat
-    never resets the numbering; then `conversation_members` and `user_conversations` for both users, `joined_at` =
+  - Writes the conversation's row with `IF NOT EXISTS` (`first_bucket` = the current month: where its history
+    starts; today in `conversation_seq`, moving to `conversations` before step 5); then `conversation_members` and `user_conversations` for both users, `joined_at` =
     now. Only a repeat after a partial failure rewrites those rows (`joined_at` refreshes: accepted by the owner).
   - `unavailable`: the message says `user check failed` (auth) or `storage unavailable` (Cassandra). Every chat
     error carries the request's `trace_id`.
@@ -317,13 +317,19 @@ number (chat tables, frames, messages), so number changes and deleted accounts s
   are inside; E2E ciphertext later). Server-made messages later get their own `payload_ver`. Limits: the app
   allows 65,536 characters of text; the server refuses a `payload` over 512 KiB; the gateway's frame limit after
   `auth` becomes ~600 KiB (step 5). Media goes over HTTPS to object storage; the message holds a reference.
-- **`send {"conv_id","msg_id","created_at","payload_ver","payload"}` → `result {"msg_id","seq"}`** = ✓.
+- **`send {"conv_id","msg_id","created_at","payload_ver","payload"}` → `result {"msg_id","order_id"}`** = ✓.
   Errors: `not_member`, `too_large`, `bad_created_at`, `unavailable` (the app keeps the message in its outbox).
-  No server-side dedup (§5.1 of `PLAN.md`). History month bucket = the server's time.
+  A blocked or deleted recipient is not an error: the message is stored and gets its ✓.
+  No server-side dedup (§5.1 of `PLAN.md`).
+- **Order = server time (decided 2026-12-25).** `order_id` is a UUIDv7 chat-service makes once per `send`, when it
+  receives the message. Conversations are sorted by it everywhere (as lowercase text it sorts by time too, e.g. in
+  SQLite); the history month bucket is its month (UTC). `created_at` is only shown, never used for sorting. There
+  is no message number per conversation. Known limit: pods' clocks differ by milliseconds, so two messages sent at
+  almost the same moment may be stored in the other order.
 - **Fan-out** (step 6): to every device of every member, the sending device included (the app drops its own copy
   by `msg_id`); ✓ only after every inbox is written.
-- **`deliver`** (step 7) carries `inbox_id`, `inbox_seq`, `conv_id`, `seq` (the conversation's number: read
-  receipts later use it), `msg_id`, `sender_user_id`, `sender_device_id`, `created_at`, `payload_ver`, `payload`.
+- **`deliver`** (step 7) carries `inbox_id`, `inbox_seq`, `conv_id`, `order_id` (the position in the
+  conversation: read receipts later use it), `msg_id`, `sender_user_id`, `sender_device_id`, `created_at`, `payload_ver`, `payload`.
   Sync ("everything after my cursor") and cumulative acks: frames defined in step 7.
 - No chat-list request for now (the device keeps its list); `user_conversations` is written anyway, for
   restoring a new device later.
