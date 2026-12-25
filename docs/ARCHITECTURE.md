@@ -4,7 +4,7 @@ The current shape of the whole system: which services exist, what each owns, how
 and the conventions every repo follows. **Keep it true:** when a change alters anything here, update this file
 in the same task (and add a row to the change log in `PLAN.md`). Plans and phases live in `PLAN.md`.
 
-Last updated: 2026-12-24 (chat-service: `create_conversation` live, Cassandra, `/livez`, phase 9 step 4).
+Last updated: 2026-12-25 (`send` to a blocked or deleted recipient, §5.6).
 
 ---
 
@@ -319,6 +319,7 @@ number (chat tables, frames, messages), so number changes and deleted accounts s
   `auth` becomes ~600 KiB (step 5). Media goes over HTTPS to object storage; the message holds a reference.
 - **`send {"conv_id","msg_id","created_at","payload_ver","payload"}` → `result {"msg_id","seq"}`** = ✓.
   Errors: `not_member`, `too_large`, `bad_created_at`, `unavailable` (the app keeps the message in its outbox).
+  A blocked or deleted recipient is not an error: the message is stored and gets its ✓.
   No server-side dedup (§5.1 of `PLAN.md`). History month bucket = the server's time.
 - **Fan-out** (step 6): to every device of every member, the sending device included (the app drops its own copy
   by `msg_id`); ✓ only after every inbox is written.
