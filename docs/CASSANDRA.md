@@ -54,18 +54,21 @@ Useful: `DESCRIBE KEYSPACE chat;`, `SELECT * FROM chat.<table> LIMIT 10;`, `exit
 ## Tables (keyspace `chat`)
 | Table | Key | Notes |
 |---|---|---|
-| `inbox_by_device` | device → inbox_seq | 30-day TTL + TimeWindowCompaction: rows expire, nothing deletes them one by one; static `last_seq` + `inbox_id` (numbering, `PLAN.md` §5.1); `payload_ver` |
-| `messages_by_conversation` | (conversation, month) → seq desc | full history; `payload_ver` |
-| `conversation_seq` | conversation | last history number handed out; `first_bucket` (first history month, written at create) |
+| `inbox_by_device` | device → inbox_seq | 30-day TTL + TimeWindowCompaction: rows expire, nothing deletes them one by one; static `last_seq` + `inbox_id` (numbering, `PLAN.md` §5.1); `payload_ver`, `order_id` |
+| `message_history` | (conversation, month) → order_id desc | full history; `order_id` = UUIDv7, server time |
+| `conversations` | conversation | `first_bucket` (first history month, written at create) |
+| `conversation_seq` | conversation | old: replaced by `conversations`; dropped once chat-service no longer writes it |
 | `user_conversations` | user → conversation | chat list |
 | `conversation_members` | conversation → user | fan-out |
 
 **Change the schema:** add new statements at the END of `schema.cql` in `manual/cassandra-schema.yaml`
 (`ALTER TABLE …`, `CREATE TABLE IF NOT EXISTS …`). Never edit or remove old ones. Push, then run the schema pod.
 `device_inbox_seq` and `devices_by_user` were dropped on 2026-12-10 (never used; device lists come from
-auth-service, `ARCHITECTURE.md` §5.4).
+auth-service, `ARCHITECTURE.md` §5.4). `messages_by_conversation` was replaced by `message_history` on 2026-12-25
+(it never had a writer).
 
-## Message numbers (decided in phase 6)
+## Inbox numbers (decided in phase 6)
+Only the per-device inbox has numbers; a conversation is ordered by `order_id` (server time, `PLAN.md` §5.1).
 Numbers come from lightweight transactions: "set the counter from N to N+1 only if it is still N, else retry".
 Benchmark on this cluster: 287 numbers/s with 20 writers on 20 devices (median 66 ms), 43/s with 20 writers
 fighting over one device, 0 duplicates.
