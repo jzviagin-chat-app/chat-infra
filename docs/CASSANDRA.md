@@ -57,7 +57,6 @@ Useful: `DESCRIBE KEYSPACE chat;`, `SELECT * FROM chat.<table> LIMIT 10;`, `exit
 | `inbox_by_device` | device → inbox_seq | 30-day TTL + TimeWindowCompaction: rows expire, nothing deletes them one by one; static `last_seq` + `inbox_id` (numbering, `PLAN.md` §5.1); `payload_ver`, `order_id` |
 | `message_history` | (conversation, month) → order_id desc | full history; `order_id` = UUIDv7, server time |
 | `conversations` | conversation | `first_bucket` (first history month, written at create) |
-| `conversation_seq` | conversation | old: replaced by `conversations`; dropped once chat-service no longer writes it |
 | `user_conversations` | user → conversation | chat list |
 | `conversation_members` | conversation → user | fan-out |
 
@@ -65,7 +64,7 @@ Useful: `DESCRIBE KEYSPACE chat;`, `SELECT * FROM chat.<table> LIMIT 10;`, `exit
 (`ALTER TABLE …`, `CREATE TABLE IF NOT EXISTS …`). Never edit or remove old ones. Push, then run the schema pod.
 `device_inbox_seq` and `devices_by_user` were dropped on 2026-12-10 (never used; device lists come from
 auth-service, `ARCHITECTURE.md` §5.4). `messages_by_conversation` was replaced by `message_history` on 2026-12-25
-(it never had a writer).
+(it never had a writer); `conversation_seq` was replaced by `conversations` and dropped on 2026-12-27.
 
 ## Inbox numbers (decided in phase 6)
 Only the per-device inbox has numbers; a conversation is ordered by `order_id` (server time, `PLAN.md` §5.1).
@@ -85,7 +84,6 @@ APPLY BATCH;   -- conflict: the reply carries the current last_seq / inbox_id; r
 ```
 Tested: `manual/cassandra-inbox-atomic-test.yaml` (atomicity, speed) and `manual/cassandra-inbox-expiry-test.yaml`
 (restart after expiry); results and rules in `PLAN.md` §5.1.
-Conversation numbers keep the counter row (display order only).
 
 ## Backups
 The `backup` container in the `cassandra-0` pod sleeps until **00:45 UTC** and then:
