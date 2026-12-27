@@ -118,7 +118,9 @@ data:
     );
     ALTER TABLE chat.inbox_by_device ADD IF NOT EXISTS order_id uuid;  -- same value as in message_history
     DROP TABLE IF EXISTS chat.messages_by_conversation;  -- never had a writer
-    -- conversation_seq is dropped once no running chat-service version writes to it.
+
+    -- 2026-12-27: create_conversation writes chat.conversations (chat-service #6); nothing uses conversation_seq.
+    DROP TABLE IF EXISTS chat.conversation_seq;
 ---
 apiVersion: v1
 kind: Pod

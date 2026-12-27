@@ -4,7 +4,7 @@ The current shape of the whole system: which services exist, what each owns, how
 and the conventions every repo follows. **Keep it true:** when a change alters anything here, update this file
 in the same task (and add a row to the change log in `PLAN.md`). Plans and phases live in `PLAN.md`.
 
-Last updated: 2026-12-25 (messages ordered by server time, `send` to a blocked or deleted recipient, §5.6).
+Last updated: 2026-12-27 (`create_conversation` writes `conversations`; `conversation_seq` dropped, §4, §5.6).
 
 ---
 
@@ -108,7 +108,7 @@ stateful things on `ops` (databases) or `lb` (Redis)**. A free (unpaid) tenancy 
 | Store | Address in the cluster | Owner | Contents |
 |---|---|---|---|
 | Postgres 17 | `postgres.database.svc.cluster.local:5432`, db `auth` | auth-service | live: `users`, `devices` (+ `role` `primary`/`linked`, one active primary per user by a partial unique index: migration 0004), `otp_challenges` (+ registration-token columns: 0003), `sms_daily_usage` (0002), `refresh_tokens` (migration 0005), `device_cache_dirty` (users whose device-list cache must be rewritten, §5.4; migration 0006); later `device_links` |
-| Cassandra 5.0.9 | `cassandra.chat-db.svc.cluster.local:9042`, keyspace `chat` | chat-service | `inbox_by_device`, `message_history`, `conversations`, `user_conversations`, `conversation_members`; `conversation_seq` until chat-service stops writing it |
+| Cassandra 5.0.9 | `cassandra.chat-db.svc.cluster.local:9042`, keyspace `chat` | chat-service | `inbox_by_device`, `message_history`, `conversations`, `user_conversations`, `conversation_members` |
 | Redis 7.4 | `redis://redis:6379` (namespace default): db `0` chat, `1` auth, `2` shared between services | auth-service (db 1), shared (db 2: auth-service and chat-service); db 0 unused since the gateway | only rebuildable state: auth's per-phone / per-IP rate-limit counters (keys `auth:rl:…`); db 2: revoked devices (`revoked:device:<id>`), device lists (`devices:<user_id>`, §5.4), registry and holder channels (§5.3) |
 | Object storage | `https://axmmbljjebqv.compat.objectstorage.il-jerusalem-1.oraclecloud.com` | infra | `chat-logs` (Loki), `chat-traces` (Tempo), `chat-backups` (`postgres/`, `cassandra/`); later media |
 
@@ -303,13 +303,14 @@ number (chat tables, frames, messages), so number changes and deleted accounts s
 - **`create_conversation {"user_id":…}` → `result {"conv_id":…}`** (live, step 4; detail
   `chat-service/docs/CHAT.md`):
   - `user_id` must be a canonical lowercase 8-4-4-4-12 UUID, else `invalid_request` with `"field":"user_id"`.
-  - Members already there → `result` at once: no call to auth, no write.
+  - Members already there → `result` at once: no call to auth, no write. So a repeat never fills in a missing
+    `conversations` row.
   - Otherwise chat checks the other user with auth's `GET /internal/users/{user_id}` (§5.4). `404`, `blocked` and
     any other non-active status (e.g. a future `deleted`) → `unknown_user`: the caller learns nothing more. A chat
     with yourself skips the check.
-  - Writes the conversation's row with `IF NOT EXISTS` (`first_bucket` = the current month: where its history
-    starts; today in `conversation_seq`, moving to `conversations` before step 5); then `conversation_members` and `user_conversations` for both users, `joined_at` =
-    now. Only a repeat after a partial failure rewrites those rows (`joined_at` refreshes: accepted by the owner).
+  - Writes the `conversations` row with `IF NOT EXISTS` (`first_bucket` = the current month: where its history
+    starts); then `conversation_members` and `user_conversations` for both users, `joined_at` = now. Only a
+    repeat after a partial failure rewrites those rows (`joined_at` refreshes: accepted by the owner).
   - `unavailable`: the message says `user check failed` (auth) or `storage unavailable` (Cassandra). Every chat
     error carries the request's `trace_id`.
 - **Message:** `msg_id` (UUIDv7, made by the app), `created_at` (the app's clock, accepted within ±24 h),
