@@ -318,7 +318,9 @@ CREATE TABLE message_history (
 ) WITH CLUSTERING ORDER BY (order_id DESC);
 ```
 Rules:
-- **All writes are idempotent.** Retrying with the same key overwrites with the same value.
+- **A write retried with the same key overwrites the same row.** A resent message is not such a retry: it gets
+  a new `order_id`, so `message_history` and every inbox store it again, and apps drop it by `msg_id` (no
+  server-side dedup, §4.2).
 - The ack cursor lives on the device. Inbox rows simply expire; nothing deletes them one by one.
 - **Inbox numbers come from lightweight transactions (LWT)** (decided in phase 6): "set from N to N+1 only if it
   is still N, else retry". Benchmark on this cluster (counter row): 287 numbers/s with 20 writers on 20 devices
