@@ -1,6 +1,6 @@
 # 0005. Why `message_history` stores `sender_device_id`
 
-- **Date:** 2026-12-28
+- **Date:** 2026-12-29
 - **Status:** decided (not needed today)
 
 ## Question
