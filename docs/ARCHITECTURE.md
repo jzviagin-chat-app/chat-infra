@@ -4,7 +4,7 @@ The current shape of the whole system: which services exist, what each owns, how
 and the conventions every repo follows. **Keep it true:** when a change alters anything here, update this file
 in the same task (and add a row to the change log in `PLAN.md`). Plans and phases live in `PLAN.md`.
 
-Last updated: 2026-12-27 (`create_conversation` writes `conversations`; `conversation_seq` dropped, §4, §5.6).
+Last updated: 2026-12-29 (`send` live: history write, ✓ = `result`; frame limit 520 KiB, §5.2, §5.6).
 
 ---
 
@@ -14,7 +14,7 @@ Last updated: 2026-12-27 (`create_conversation` writes `conversations`; `convers
 |---|---|---|
 | `chat-infra` | Terraform (Oracle Cloud), Kubernetes manifests (`k8s/`, deployed by Argo CD), hand-run jobs (`manual/`), **all system docs (`docs/`)**, the shared Claude Code workflow plugin (`plugins/chat-workflow/`) | live |
 | `auth-service` | Phone + SMS-code signup/login, devices, tokens. Python 3.14 / async FastAPI / Postgres | live: sign-up/login (`otp/request`, `otp/verify`, `register`), sessions (`token/refresh`, `logout`, `devices`), `jwks.json`; device lists for chat-service (`devices:<user_id>`, internal endpoint) and the sign-out push (phase 9 step 1); internal user check `GET /internal/users/{user_id}` (phase 9 step 3); traces and metrics |
-| `chat-service` | WebSocket messaging, same stack as auth-service | gateway live (phase 9 step 2): `/ws` with token check, registry and holder channel, sign-outs, renewal/expiry, limits, Redis outage mode, local revoked list; chat module: `create_conversation` live (phase 9 step 4), `send` still answers `unavailable`; traces and metrics |
+| `chat-service` | WebSocket messaging, same stack as auth-service | gateway live (phase 9 step 2): `/ws` with token check, registry and holder channel, sign-outs, renewal/expiry, limits, Redis outage mode, local revoked list; chat module: `create_conversation` live (phase 9 step 4), `send` live (phase 9 step 5: history write, ✓ = `result`; fan-out and `deliver` still to come); traces and metrics |
 | `mobile-app` | The phone app (Expo / React Native + TypeScript). The real app's foundation; first feature: login | login and session (phase 8 steps 2–3): SMS code sign-in and registration against auth-service, signed in across restarts with token refresh, the devices list (remove other devices), sign-out; a W3C traceparent on every auth-service call (phase 8 step 4); CI. Expo SDK 58, Expo Router, MobX + TanStack Query |
 
 `main` is protected everywhere: changes arrive only through pull requests, admins included.
@@ -87,8 +87,8 @@ stateful things on `ops` (databases) or `lb` (Redis)**. A free (unpaid) tenancy 
 ### chat-service (`/`, WebSocket `/ws`)
 - Owns: inboxes, chat lists, conversation members, message history. Keyspace `chat` on Cassandra
   (user `chat_app`). Uses Redis db 2 for the connection registry and the holder channels (§5.3).
-- Today: the gateway (`/ws`, §5.2) and, in the chat module, `create_conversation` (§5.6; `send` still answers
-  `unavailable`). Requirements and schema: `chat-service/docs/GATEWAY.md` (frames, close codes, envelope, Redis
+- Today: the gateway (`/ws`, §5.2) and, in the chat module, `create_conversation` and `send` (§5.6; `send` writes
+  the history and answers ✓; fan-out and `deliver` still to come). Requirements and schema: `chat-service/docs/GATEWAY.md` (frames, close codes, envelope, Redis
   messages) and `chat-service/docs/CHAT.md` (chat module). The messaging design is in `PLAN.md` section 4.
 - Health: `/livez` (startup and liveness probes) answers 200 once the app has started and never depends on Redis or
   Cassandra afterwards, so an outage doesn't restart the pods. `/healthz` (readiness probe, 3 misses = 15 s) is 503
@@ -205,7 +205,7 @@ here or on another pod), 4007 rate limited, 1009 frame too large, 1012 shutdown,
   get `auth_required` (the app renews through auth, which checks Postgres). It ends as soon as Redis is back
   and every `conn:` key is rewritten; then every socket gets one `resync`.
 - **Limits:** 20 frames/s per socket (burst 40; 10 refusals in a row → 4007); frames up to 16 KiB before
-  `auth`, 64 KiB after (~600 KiB from phase 9 step 5, §5.6); at most 1000 sockets per pod still waiting for their `auth`.
+  `auth`, 520 KiB after (512 KiB of `payload` + 8 KiB for the other fields; live since phase 9 step 5, §5.6); at most 1000 sockets per pod still waiting for their `auth`.
 - **Keepalive:** the server sends a WebSocket ping every 20 s and closes the socket when no pong comes back
   within 20 s (uvicorn's built-in keepalive: ASGI apps can't send ping frames), then removes `conn:`. The app sends `{"type":"ping"}`
   every ~30 s (React Native can't send ping frames) and reconnects when no `{"type":"pong"}` comes back.
@@ -281,7 +281,7 @@ copy (it never reads auth's database).
   liveness, §3) and `GET /<prefix>/healthz` (through the ingress).
 - Phone numbers are always E.164 (`+972501234567`).
 
-### 5.6 Conversations and messages (decided 2026-12-22; `create_conversation` live since phase 9 step 4, the rest planned: steps 5–7)
+### 5.6 Conversations and messages (decided 2026-12-22; `create_conversation` live since phase 9 step 4, `send` since step 5; fan-out and `deliver` planned: steps 6–7)
 1:1 only for now; groups later reuse the same tables and send path. Identity is always `user_id`, never a phone
 number (chat tables, frames, messages), so number changes and deleted accounts stay auth's concern.
 - **Every chat action goes over the socket.** The gateway is the only token / revocation check and routes each
@@ -313,15 +313,24 @@ number (chat tables, frames, messages), so number changes and deleted accounts s
     repeat after a partial failure rewrites those rows (`joined_at` refreshes: accepted by the owner).
   - `unavailable`: the message says `user check failed` (auth) or `storage unavailable` (Cassandra). Every chat
     error carries the request's `trace_id`.
-- **Message:** `msg_id` (UUIDv7, made by the app), `created_at` (the app's clock, accepted within ±24 h),
-  `payload_ver` (int) and `payload` (opaque: the server never reads it; content type, text and media references
-  are inside; E2E ciphertext later). Server-made messages later get their own `payload_ver`. Limits: the app
-  allows 65,536 characters of text; the server refuses a `payload` over 512 KiB; the gateway's frame limit after
-  `auth` becomes ~600 KiB (step 5). Media goes over HTTPS to object storage; the message holds a reference.
-- **`send {"conv_id","msg_id","created_at","payload_ver","payload"}` → `result {"msg_id","order_id"}`** = ✓.
-  Errors: `not_member`, `too_large`, `bad_created_at`, `unavailable` (the app keeps the message in its outbox).
-  A blocked or deleted recipient is not an error: the message is stored and gets its ✓.
-  No server-side dedup (§5.1 of `PLAN.md`).
+- **Message:** `msg_id` (must be a UUIDv7, made by the app), `created_at` (the app's clock, decided 2026-12-28:
+  epoch milliseconds, UTC, an integer; outside ±24 h of the server's time → `bad_created_at`, exactly 24 h is
+  accepted), `payload_ver` (int) and `payload` (opaque: the server never reads it; content type, text and media
+  references are inside; E2E ciphertext later). `payload` is a standard padded base64 string (decided 2026-12-28);
+  an empty one is accepted. Server-made messages later get their own `payload_ver`. Limits: the app allows 65,536
+  characters of text; the server refuses a `payload` over 524,288 base64 characters (512 KiB of text, ≈ 384 KiB
+  decoded), checked before decoding; the gateway's frame limit after `auth` is 520 KiB (§5.2). Media goes over
+  HTTPS to object storage; the message holds a reference. Why: `docs/decisions/` 0002 (base64), 0003
+  (`created_at`), 0004 (size limit).
+- **`send {"conv_id","msg_id","created_at","payload_ver","payload"}` → `result {"msg_id","order_id"}`** = ✓
+  (live, step 5; detail `chat-service/docs/CHAT.md` §4). ✓ once the history row is written (from step 6: once
+  every inbox is written too).
+  Errors: `invalid_request` with `field`, `not_member` (also for an unknown `conv_id`), `too_large`,
+  `bad_created_at`, `unavailable` (the app keeps the message in its outbox). Every error carries the request's
+  `trace_id`. A blocked or deleted recipient is not an error: the message is stored and gets its ✓.
+  No server-side dedup (§5.1 of `PLAN.md`). Known effect: if the gateway's 10 s handler timeout fires after the
+  row was stored, the app resends and a second row with a new `order_id` is stored; apps drop it by `msg_id`.
+  The history row also stores `sender_device_id` (why: `docs/decisions/0005-sender-device-id-in-history.md`).
 - **Order = server time (decided 2026-12-25).** `order_id` is a UUIDv7 chat-service makes once per `send`, when it
   receives the message. Conversations are sorted by it everywhere (as lowercase text it sorts by time too, e.g. in
   SQLite); the history month bucket is its month (UTC). `created_at` is only shown, never used for sorting. There
@@ -390,6 +399,7 @@ from their Mac. Hand-run jobs (setup, schema, restore drills) live in `manual/` 
 | Topic | Document |
 |---|---|
 | Phases, decisions, change log, messaging design, chat data model | `docs/PLAN.md` |
+| Decision records: one per discussion (question, options, decision, why) | `docs/decisions/` |
 | Postgres: connect, backups, restore | `docs/DATABASE.md` |
 | Cassandra: users, tables, backups, restore | `docs/CASSANDRA.md` |
 | Logs, traces, metrics, Grafana | `docs/OBSERVABILITY.md` |

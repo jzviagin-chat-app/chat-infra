@@ -20,6 +20,11 @@ Only realistic problems count. Severity:
 - **Note**: anything else. Reported once, never a reason for another round.
 Don't report theoretical edge cases that can't happen in this system, or style preferences beyond the rules.
 
+## Decisions
+- **Every design discussion with the owner gets a record** in chat-infra `docs/decisions/` (one file per
+  discussion, `NNNN-<topic>.md`, format in its `README.md`), also when nothing is decided yet. Other repos hand
+  the record to the chat-infra session, like any other change to the shared docs.
+
 ## Workflow
 Tasks run with the `/chat-workflow:task` skill: plan with the owner first; nothing is executed until the owner
 says so.
