@@ -28,7 +28,7 @@ spec:
       containers:
         - name: chat
           # The tag is bumped automatically by a PR from the chat-service pipeline.
-          image: ghcr.io/jzviagin-chat-app/chat-service:sha-f6d1cf48ae9e
+          image: ghcr.io/jzviagin-chat-app/chat-service:sha-4e06b2b330d8
           ports:
             - containerPort: 8000
             - name: metrics
