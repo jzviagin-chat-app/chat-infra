@@ -198,8 +198,9 @@ Every **device** has an inbox: an append-only list of messages it hasn't confirm
 - **Duplicates (decided 2026-12-10): no dedup on the server.** A resend (lost ✓, timeout) is stored again: history
   and every inbox. Each app drops a `msg_id` (client-generated UUID) it already has **in that conversation**, live
   and when reading history, and still advances its cursor over the dropped row. The app also stamps `created_at`
-  once at creation (sent with every resend; the server accepts it within ±24 h of its own time, else uses its
-  own); the display order is the server's `order_id`.
+  once at creation (epoch milliseconds, UTC; sent with every resend; the server accepts it within ±24 h of its own
+  time, else refuses the send with `bad_created_at`, `ARCHITECTURE.md` §5.6); the display order is the server's
+  `order_id`.
 - Reconnect = "give me everything after my cursor".
 - **The cursor never skips a missing number.** Messages can reach a device out of order (several chat
   instances deliver to it); on a gap the device asks for "everything after my cursor". The display order
