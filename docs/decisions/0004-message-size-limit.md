@@ -32,6 +32,6 @@ Gateway frame limit after `auth`: 520 KiB = 512 KiB of payload + 8 KiB for the o
   base64 parsing on the event loop). Revisit before launch.
 
 ## Scenario
-A user pastes 65,536 Hebrew characters with emoji into a message. Under E2E the base64 ciphertext is about
-341 KiB: under the 512 KiB limit, so it is sent. A frame of 524,292 base64 characters is refused with
+A user pastes a full 65,536-character message. Under E2E its base64 ciphertext is at most ≈ 341 KiB (all
+emoji, the worst case; all Hebrew ≈ 171 KiB): under the 512 KiB limit, so it is sent. A frame of 524,292 base64 characters is refused with
 `too_large` before anything is decoded (verified on production 2026-12-29).
