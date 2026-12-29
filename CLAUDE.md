@@ -26,3 +26,5 @@ Other docs, read when relevant: `docs/DATABASE.md`, `docs/CASSANDRA.md`, `docs/O
 ## Keeping the design current
 When a change alters anything described in `docs/ARCHITECTURE.md` or decided in `docs/PLAN.md`, update them in
 the same branch and add a row to the PLAN.md change log. Run `/sync-design` before finishing a task.
+Every discussion gets a record in `docs/decisions/` (`NNNN-<topic>.md`, format in `docs/decisions/README.md`);
+PLAN.md links to it.
